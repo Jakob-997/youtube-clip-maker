@@ -1,0 +1,377 @@
+/* Background service worker for YouTube Clip Maker (Vivaldi & Chromium + Fast Native Host) */
+"use strict";
+
+const NATIVE_HOST = "com.ytclipmaker.host";
+const CONTENT_FILES = [
+  "lib/mp4-muxer.js",
+  "lib/clip-utils.js",
+  "lib/clip-encoder.js",
+  "content.js",
+  "overlay.js",
+];
+
+let lastClipDownloadId = null;
+let expectedClipFilename = null;
+let companionWindowId = null;
+let activeNativePort = null;
+
+function isYouTubeUrl(url) {
+  return Boolean(url && /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\//i.test(url));
+}
+
+async function openCompanionWindow() {
+  if (companionWindowId !== null) {
+    try {
+      const existing = await chrome.windows.get(companionWindowId);
+      if (existing && existing.id) {
+        await chrome.windows.update(existing.id, { focused: true });
+        return;
+      }
+    } catch {
+      companionWindowId = null;
+    }
+  }
+  const win = await chrome.windows.create({
+    url: chrome.runtime.getURL("sidepanel.html"),
+    type: "popup",
+    width: 430,
+    height: 820,
+  });
+  if (win && win.id) {
+    companionWindowId = win.id;
+  }
+}
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (windowId === companionWindowId) {
+    companionWindowId = null;
+  }
+});
+
+// Clicking the toolbar icon toggles the in-page overlay on YouTube,
+// or opens the companion window on non-YouTube tabs (e.g. for local files).
+chrome.action.onClicked.addListener(async (tab) => {
+  if (tab && tab.id && isYouTubeUrl(tab.url)) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
+      return;
+    } catch {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: CONTENT_FILES,
+        });
+        await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
+        return;
+      } catch {
+        // Fall through to companion window
+      }
+    }
+  }
+  await openCompanionWindow();
+});
+
+chrome.downloads.onCreated.addListener((item) => {
+  if (!item) return;
+  const filename = (item.filename || "").toLowerCase();
+  const url = (item.url || "").toLowerCase();
+  if (
+    expectedClipFilename &&
+    (filename.endsWith(expectedClipFilename.toLowerCase()) ||
+      url.startsWith("blob:https://www.youtube.com/") ||
+      url.startsWith("blob:chrome-extension://"))
+  ) {
+    lastClipDownloadId = item.id;
+    chrome.runtime.sendMessage({ type: "DOWNLOAD_TRACKED", downloadId: item.id }).catch(() => {});
+    chrome.tabs.query({ active: true, windowType: "normal" }, (tabs) => {
+      for (const tab of tabs || []) {
+        if (tab.id && isYouTubeUrl(tab.url)) {
+          chrome.tabs.sendMessage(tab.id, { type: "DOWNLOAD_TRACKED", downloadId: item.id }).catch(() => {});
+        }
+      }
+    });
+  }
+});
+
+function runNativeClip(payload, senderTabId, sendResponse) {
+  if (activeNativePort) {
+    sendResponse({ ok: false, error: "Another clip download is already running." });
+    return;
+  }
+
+  let settled = false;
+  let port;
+  try {
+    port = chrome.runtime.connectNative(NATIVE_HOST);
+  } catch (err) {
+    sendResponse({ ok: false, nativeUnavailable: true, error: err && err.message ? err.message : "Native host unavailable." });
+    return;
+  }
+
+  activeNativePort = port;
+
+  const finish = (response) => {
+    if (settled) return;
+    settled = true;
+    activeNativePort = null;
+    try { port.disconnect(); } catch {}
+    sendResponse(response);
+  };
+
+  port.onMessage.addListener((msg) => {
+    if (!msg) return;
+    if (msg.type === "progress") {
+      if (senderTabId) {
+        chrome.tabs.sendMessage(senderTabId, {
+          type: "FAST_CLIP_PROGRESS",
+          percent: msg.percent || 0,
+          stage: msg.stage || "Working…",
+        }).catch(() => {});
+      }
+      return;
+    }
+    if (msg.type === "done" || typeof msg.ok === "boolean") {
+      finish(msg);
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    const errMsg = chrome.runtime.lastError ? chrome.runtime.lastError.message : "Fast downloader disconnected.";
+    const unavailable = /not found|forbidden|exited/i.test(errMsg);
+    finish({ ok: false, nativeUnavailable: unavailable, error: errMsg });
+  });
+
+  port.postMessage({
+    action: payload.fullVideo ? "full" : "clip",
+    url: payload.url,
+    title: payload.title,
+    start: payload.start,
+    end: payload.end,
+    quality: payload.quality || "1080p",
+    fps: payload.fps || 30,
+    bitrateScale: payload.bitrateScale || 1.0,
+    fitLimit: payload.fitLimit || null,
+  });
+}
+
+function extractMainWorldChapters() {
+  const readText = (obj) => {
+    if (!obj) return "";
+    if (typeof obj === "string") return obj;
+    if (typeof obj.simpleText === "string") return obj.simpleText;
+    if (Array.isArray(obj.runs)) return obj.runs.map((r) => (r && r.text ? r.text : "")).join("");
+    return "";
+  };
+
+  const parseTime = (str) => {
+    const parts = String(str || "").trim().split(":");
+    if (parts.length < 2 || parts.length > 3) return NaN;
+    let total = 0;
+    for (const p of parts) {
+      if (!/^\d+$/.test(p)) return NaN;
+      total = total * 60 + Number(p);
+    }
+    return total;
+  };
+
+  const raw = [];
+  const seen = new Set();
+  const add = (title, startSec, endSec) => {
+    const clean = String(title || "").replace(/\s+/g, " ").trim();
+    if (!clean || !Number.isFinite(startSec) || startSec < 0) return;
+    const key = `${Math.round(startSec)}:${clean}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    raw.push({
+      title: clean,
+      start_time: startSec,
+      end_time: Number.isFinite(endSec) && endSec > startSec ? endSec : undefined,
+    });
+  };
+
+  const visited = new WeakSet();
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== "object" || depth > 24 || visited.has(node)) return;
+    visited.add(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+      return;
+    }
+    if (node.chapterRenderer) {
+      const c = node.chapterRenderer;
+      const ms = Number(c.timeRangeStartMillis);
+      add(readText(c.title), ms / 1000);
+    }
+    if (node.macroMarkersListItemRenderer) {
+      const m = node.macroMarkersListItemRenderer;
+      add(readText(m.title), parseTime(readText(m.timeDescription)));
+    }
+    if (node.markersList && Array.isArray(node.markersList.markers)) {
+      for (const mk of node.markersList.markers) {
+        if (!mk || typeof mk !== "object") continue;
+        const startMs = Number(mk.startMillis);
+        const durMs = Number(mk.durationMillis);
+        if (Number.isFinite(startMs)) {
+          add(readText(mk.title), startMs / 1000, Number.isFinite(durMs) ? (startMs + durMs) / 1000 : undefined);
+        }
+      }
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "responseContext" || k === "trackingParams" || k === "thumbnails") continue;
+      const v = node[k];
+      if (v && typeof v === "object") walk(v, depth + 1);
+    }
+  };
+
+  // 1. Live SPA data from ytd-app / ytd-watch-flexy / ytInitialData
+  const app = document.querySelector("ytd-app");
+  if (app && app.data) walk(app.data);
+  if (raw.length < 2) {
+    const flexy = document.querySelector("ytd-watch-flexy");
+    if (flexy && flexy.__data) walk(flexy.__data);
+  }
+  if (raw.length < 2 && window.ytInitialData) {
+    walk(window.ytInitialData);
+  }
+
+  // 2. Fallback: live playerResponse shortDescription timestamps
+  if (raw.length < 2) {
+    const player = document.querySelector("#movie_player");
+    const pr = (player && typeof player.getPlayerResponse === "function" && player.getPlayerResponse()) || window.ytInitialPlayerResponse;
+    const desc = pr && pr.videoDetails && pr.videoDetails.shortDescription;
+    if (typeof desc === "string") {
+      const pattern = /^(?:\s*[-•*[(]?\s*)?(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)\s*[)\]]?\s*[-–—:|]?\s*(.+)$/;
+      for (const line of desc.split(/\r?\n/)) {
+        const m = pattern.exec(line.trim());
+        if (!m) continue;
+        const sec = (m[1] ? Number(m[1]) * 3600 : 0) + Number(m[2]) * 60 + Number(m[3]);
+        const title = m[4].replace(/^[-–—:|•\s]+/, "").trim();
+        add(title, sec);
+      }
+    }
+  }
+
+  // 3. Fallback: DOM chapter items
+  if (raw.length < 2) {
+    for (const item of document.querySelectorAll("ytd-macro-markers-list-item-renderer")) {
+      const t = item.querySelector("#time");
+      const h = item.querySelector("h4.macro-markers, #details h4");
+      if (t) add(h ? h.textContent : "Chapter", parseTime(t.textContent));
+    }
+  }
+
+  const video = document.querySelector("video.html5-main-video") || document.querySelector("video");
+  const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  return { raw, duration };
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || !msg.type) return;
+
+  if (msg.type === "GET_YT_CHAPTERS") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ raw: [], duration: 0 });
+      return;
+    }
+    chrome.scripting.executeScript(
+      { target: { tabId }, world: "MAIN", func: extractMainWorldChapters },
+      (results) => {
+        if (chrome.runtime.lastError || !results || !results[0] || !results[0].result) {
+          sendResponse({ raw: [], duration: 0 });
+        } else {
+          sendResponse(results[0].result);
+        }
+      }
+    );
+    return true;
+  }
+
+  if (msg.type === "NATIVE_PING") {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "ping" }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          sendResponse({ ok: false });
+        } else {
+          sendResponse(resp);
+        }
+      });
+    } catch {
+      sendResponse({ ok: false });
+    }
+    return true;
+  }
+
+  if (msg.type === "FAST_CLIP") {
+    runNativeClip(msg, sender && sender.tab ? sender.tab.id : null, sendResponse);
+    return true;
+  }
+
+  if (msg.type === "FAST_CLIP_CANCEL") {
+    if (activeNativePort) {
+      try { activeNativePort.disconnect(); } catch {}
+      activeNativePort = null;
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === "REVEAL_PATH") {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "reveal", path: msg.path }, (resp) => {
+        sendResponse(resp || { ok: false });
+      });
+    } catch {
+      sendResponse({ ok: false });
+    }
+    return true;
+  }
+
+  if (msg.type === "EXPECT_CLIP_DOWNLOAD") {
+    expectedClipFilename = msg.filename || null;
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (msg.type === "SHOW_IN_FOLDER") {
+    const id = msg.downloadId || lastClipDownloadId;
+    if (!id) {
+      sendResponse({ ok: false, error: "No recent export found." });
+      return;
+    }
+    try {
+      chrome.downloads.show(id);
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (msg.type === "OPEN_FULL_TAB") {
+    chrome.tabs.create({ url: chrome.runtime.getURL("sidepanel.html?full=1") }, () => {
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (msg.type === "NAVIGATE_YOUTUBE") {
+    const targetUrl = msg.url;
+    chrome.tabs.query({ windowType: "normal" }, (tabs) => {
+      const list = tabs || [];
+      const activeYt = list.find((t) => t.active && isYouTubeUrl(t.url));
+      if (activeYt && activeYt.id) {
+        chrome.tabs.update(activeYt.id, { url: targetUrl, active: true }, (tab) => {
+          sendResponse({ ok: true, tabId: tab ? tab.id : activeYt.id });
+        });
+      } else {
+        chrome.tabs.create({ url: targetUrl }, (tab) => {
+          sendResponse({ ok: true, tabId: tab ? tab.id : null });
+        });
+      }
+    });
+    return true;
+  }
+});

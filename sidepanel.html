@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YouTube Clip Maker</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <span class="brand" aria-hidden="true">✂</span>
+      <h1>YouTube Clip Maker</h1>
+      <div class="header-actions">
+        <button type="button" id="open-tab" class="ghost" title="Open in full browser tab">Full tab</button>
+        <button type="button" id="theme-toggle" class="ghost">Dark mode</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Source panel -->
+    <section class="panel" aria-label="Source">
+      <div class="row between source-tools">
+        <div class="row">
+          <button type="button" id="youtube-mode" aria-pressed="true">YouTube</button>
+          <button type="button" id="local-mode" aria-pressed="false">Local file</button>
+        </div>
+        <small id="file-info" class="secondary"></small>
+      </div>
+
+      <form id="youtube-form" class="row">
+        <input id="url" type="text" inputmode="url" aria-label="YouTube URL" placeholder="Paste a YouTube URL or open a YouTube tab" autocomplete="off">
+        <button class="primary" type="submit" id="load-url">Load</button>
+      </form>
+
+      <div class="row" id="local-tools" hidden>
+        <input id="file-input" type="file" accept="video/*" hidden>
+        <button type="button" id="pick">Open video file</button>
+        <small class="secondary">Works with Windows Snipping Tool recordings.</small>
+      </div>
+
+      <p id="source-status" class="source-status secondary" role="status"></p>
+    </section>
+
+    <div class="workspace">
+      <!-- Editor column -->
+      <section class="editor stack" aria-label="Clip editor">
+        <section class="panel preview" aria-label="Video preview">
+          <div class="stage" id="stage">
+            <div class="stack stage-inner">
+              <p id="stage-title">Open a YouTube video or local file</p>
+              <small id="stage-subtitle">Controls sync live with your active YouTube tab.</small>
+              <div class="row center" id="stage-actions" hidden>
+                <a class="button stage-btn" id="watch" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+              </div>
+            </div>
+          </div>
+          <video id="video" preload="metadata" playsinline controls hidden aria-label="Local source video"></video>
+
+          <div class="preview-controls stack">
+            <div class="row between">
+              <div class="row">
+                <button type="button" id="play" disabled>Play</button>
+                <button type="button" id="play-selection" disabled>Play selection</button>
+              </div>
+              <small class="time" id="clock">0:00 / 0:00</small>
+            </div>
+            <input type="range" id="seek" min="0" max="30" value="0" step="0.01" aria-label="Seek position" disabled>
+            <canvas id="track" class="track" height="16" aria-hidden="true"></canvas>
+          </div>
+        </section>
+
+        <!-- Clip range -->
+        <section class="panel">
+          <div class="row between">
+            <h2>Clip range</h2>
+            <small class="time secondary" id="duration"></small>
+          </div>
+          <div class="fields">
+            <div class="field-group">
+              <label for="start">Start</label>
+              <div class="row nowrap">
+                <input id="start" type="text" inputmode="decimal" value="0:00" disabled>
+                <button type="button" id="mark-start" disabled title="Use current playhead time">Set start</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="end">End</label>
+              <div class="row nowrap">
+                <input id="end" type="text" inputmode="decimal" value="0:00" disabled>
+                <button type="button" id="mark-end" disabled title="Use current playhead time">Set end</button>
+              </div>
+            </div>
+          </div>
+          <small class="status error" id="range-error" role="alert"></small>
+        </section>
+
+        <!-- Chapters -->
+        <section class="panel" id="chapter-panel">
+          <div class="row between">
+            <h2>Chapters</h2>
+            <small id="chapter-note" class="secondary">No chapters available.</small>
+          </div>
+          <div id="chapters" class="chapter-list" hidden></div>
+        </section>
+      </section>
+
+      <!-- Share & Export column -->
+      <aside class="stack" aria-label="Share and export">
+        <section class="panel" id="link-panel">
+          <h2>Share</h2>
+          <button type="button" id="copy" disabled>Copy share text</button>
+          <small id="link-note" class="secondary">Load a YouTube video to copy links to the clip start and full video.</small>
+          <small id="copy-status" class="status" role="status"></small>
+          <textarea id="copy-fallback" rows="3" aria-label="Share text" readonly hidden></textarea>
+        </section>
+
+        <section class="panel">
+          <h2>Export MP4</h2>
+
+          <div id="attach-row" class="stack" hidden>
+            <button type="button" id="attach-file">Attach matching local video</button>
+            <small class="secondary">Or export directly by recording the selected range from the YouTube tab. Use media you own or have permission to use.</small>
+          </div>
+
+          <div class="presets" aria-label="Export preset">
+            <button type="button" id="standard" aria-pressed="true">
+              Standard
+              <small id="standard-size">~6 MB / 30 sec</small>
+            </button>
+            <button type="button" id="gameplay" aria-pressed="false">
+              Gameplay
+              <small id="gameplay-size">~8–12 MB / 30 sec</small>
+            </button>
+          </div>
+
+          <label class="stack">
+            <span class="label-text">Send in WhatsApp as</span>
+            <select id="limit">
+              <option value="64000000">Video · 64 MB (slower connection)</option>
+              <option value="100000000">Video · 100 MB (faster connection)</option>
+              <option value="2000000000">Document · 2 GB</option>
+            </select>
+          </label>
+          <small>
+            <a href="https://faq.whatsapp.com/453914586839706/?cms_platform=windows-desktop" target="_blank" rel="noopener noreferrer">WhatsApp attachment limits</a>
+          </small>
+
+          <div class="row between estimate-box">
+            <div>
+              <small class="secondary">Estimated size</small>
+              <div class="size time" id="estimate" aria-live="polite">—</div>
+            </div>
+            <small id="quality" class="secondary">Up to 720p · 30 fps</small>
+          </div>
+
+          <div class="stack tint" id="fit-panel" hidden>
+            <small id="fit-message"></small>
+            <div class="row">
+              <button type="button" id="fit">Fit to limit</button>
+              <button type="button" id="trim">Trim shorter</button>
+            </div>
+          </div>
+
+          <div class="progress-wrap stack" id="progress-wrap" hidden>
+            <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+            <div class="row between">
+              <small id="progress-text" class="secondary time">Recording… 0%</small>
+              <button type="button" id="cancel-export" class="danger-link">Cancel</button>
+            </div>
+          </div>
+
+          <button type="button" id="export" class="primary" disabled>Export MP4</button>
+          <small id="export-status" class="status" role="status"></small>
+          <button type="button" id="reveal" hidden>Show in folder</button>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script src="lib/mp4-muxer.js"></script>
+  <script src="lib/clip-utils.js"></script>
+  <script src="lib/clip-encoder.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+native/host.log
+native/com.ytclipmaker.host.json
+native/__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
