@@ -63,6 +63,17 @@
       margin: 0 0 18px;
       font-family: "Roboto", "Segoe UI", system-ui, sans-serif;
     }
+    :host(.shorts-floating) {
+      position: fixed;
+      right: 22px;
+      top: 80px;
+      width: 340px;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 104px);
+      overflow-y: auto;
+      margin: 0;
+      z-index: 2147483640;
+    }
     .card {
       --ink: #f3f7f5;
       --dim: #a8b9b0;
@@ -328,23 +339,31 @@
     .link-btn:hover { background: transparent; filter: brightness(1.12); }
   `;
 
+  function isShortsPage() {
+    return /^\/shorts\//i.test(location.pathname);
+  }
+
   function isTheaterMode() {
+    if (isShortsPage()) return false;
     const flexy = document.querySelector("ytd-watch-flexy");
     return Boolean(flexy && flexy.hasAttribute("theater"));
   }
 
   function toggleTheaterMode() {
+    if (isShortsPage()) return;
     const btn = document.querySelector(".ytp-size-button");
     if (btn) btn.click();
   }
 
   function getSidebarAnchor() {
+    if (isShortsPage()) return document.body;
     return (
       document.querySelector("ytd-watch-flexy #secondary-inner") ||
       document.querySelector("ytd-watch-flexy #secondary") ||
       document.querySelector("#secondary-inner") ||
       document.querySelector("#secondary") ||
-      document.querySelector("#below")
+      document.querySelector("#below") ||
+      document.body
     );
   }
 
@@ -475,13 +494,20 @@
       renderChapters();
     }
 
+    const floating = isShortsPage() || anchor === document.body;
+    host.classList.toggle("shorts-floating", floating);
     if (host.parentElement !== anchor) {
-      anchor.prepend(host);
+      if (floating) anchor.appendChild(host);
+      else anchor.prepend(host);
     }
     return true;
   }
 
   function updateScrubBarHighlight() {
+    if (isShortsPage()) {
+      if (rangeHighlight) rangeHighlight.style.display = "none";
+      return;
+    }
     const bar = document.querySelector(".ytp-progress-bar");
     if (!bar || !state.open || !state.valid || !state.duration) {
       if (rangeHighlight) rangeHighlight.style.display = "none";
@@ -593,6 +619,9 @@
     if (!host || !state.open) return;
 
     els.card.dataset.theme = document.documentElement.hasAttribute("dark") ? "dark" : "light";
+    if (els.chapterSelect && els.chapterSelect.parentElement) {
+      els.chapterSelect.parentElement.hidden = isShortsPage();
+    }
 
     const clipLen = state.valid ? Math.max(0, state.end - state.start) : 0;
     els.clipLen.textContent = clipLen ? `✂ Clip · ${U.stamp(clipLen)}` : "✂ Clip";
@@ -863,7 +892,40 @@
     }
   });
 
+  let shortsFab = null;
+
+  function ensureShortsButton() {
+    const onShorts = isShortsPage() && Boolean(U.canonicalYouTubeUrl(location.href));
+    if (!onShorts) {
+      if (shortsFab) shortsFab.style.display = "none";
+      return;
+    }
+    if (!shortsFab || !document.body.contains(shortsFab)) {
+      shortsFab = document.createElement("button");
+      shortsFab.type = "button";
+      shortsFab.id = "yt-clip-maker-shorts-fab";
+      shortsFab.title = "Clip YouTube Short";
+      shortsFab.setAttribute("aria-label", "Clip YouTube Short");
+      shortsFab.style.cssText =
+        "position:fixed;right:22px;bottom:24px;z-index:2147483635;" +
+        "display:inline-flex;align-items:center;gap:7px;padding:10px 15px;" +
+        "border-radius:999px;border:1.5px solid rgba(56,193,134,0.6);" +
+        "background:rgba(20,28,25,0.94);color:#38c186;font:600 13.5px/1 'Roboto','Segoe UI',sans-serif;" +
+        "cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,0.42);backdrop-filter:blur(10px);";
+      shortsFab.innerHTML =
+        `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg><span>Clip Short</span>`;
+      shortsFab.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggle();
+      });
+      document.body.appendChild(shortsFab);
+    }
+    shortsFab.style.display = state.open ? "none" : "inline-flex";
+  }
+
   function ensurePlayerButton() {
+    ensureShortsButton();
+    if (isShortsPage()) return;
     const parsed = U.canonicalYouTubeUrl(location.href);
     if (!parsed) return;
     const rightControls = document.querySelector(".ytp-right-controls");
@@ -920,12 +982,14 @@
       state.videoId = cur.videoId;
       state.chapters = [];
       state.selectedChapterIdx = "";
-      const defaultEnd = cur.duration > 0 ? Math.min(30, Math.round(cur.duration * 100) / 100) : 30;
+      const defaultEnd = cur.duration > 0
+        ? (isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100))
+        : 30;
       setRange(0, defaultEnd, false);
       renderChapters();
-      refreshChapters(false);
+      if (!isShortsPage()) refreshChapters(false);
     } else if (cur.duration > 0 && state.end > cur.duration + 0.5) {
-      setRange(0, Math.min(30, Math.round(cur.duration * 100) / 100), false);
+      setRange(0, isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100), false);
     }
 
     if (state.open) render();
@@ -959,15 +1023,17 @@
         const s = Math.floor(cur.currentTime);
         setRange(s, Math.min(cur.duration, s + 30), false);
       }
-      if (cur.videoId && !state.chapters.length) {
+      if (cur.videoId && !state.chapters.length && !isShortsPage()) {
         refreshChapters(true);
       }
+      ensureShortsButton();
       syncFromYouTube();
       render();
     } else {
       state.open = false;
       if (host) host.hidden = true;
       updateScrubBarHighlight();
+      ensureShortsButton();
 
       // Restore Theater mode if it was active before opening Clip mode
       if (state.wasTheater) {

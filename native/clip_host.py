@@ -242,11 +242,13 @@ def handle_clip(msg):
         trim_offset = start - pad_start
 
         fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
+        # Support both landscape (e.g. 1920x1080) and vertical Shorts (e.g. 1080x1920)
         fmt = (
-            f"bv[height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[height<={max_height}]{fps_filter}+ba/"
-            f"bv[height<={max_height}]+ba/"
-            f"b[height<={max_height}]/b"
+            f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+            f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+            f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
+            f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
+            f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
         )
         ydl_opts = {
             "quiet": True,
@@ -280,8 +282,10 @@ def handle_clip(msg):
 
         for attempt in range(attempts):
             video_bitrate = max(60_000, int(budget - AUDIO_BITRATE))
+            # Preserve full vertical resolution on portrait YouTube Shorts (e.g. 1080x1920 for 1080p)
             vf = (
-                f"scale=w='min({max_width},iw)':h='min({max_height},ih)':"
+                f"scale=w='if(gt(ih,iw),min({max_height},iw),min({max_width},iw))':"
+                f"h='if(gt(ih,iw),min({max_width},ih),min({max_height},ih))':"
                 f"force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,fps={fps}"
             )
             cmd = [
@@ -333,6 +337,7 @@ def handle_full_video(msg):
         raise RuntimeError("Invalid video URL.")
 
     preset = QUALITY_PRESETS.get(quality, QUALITY_PRESETS["1080p"])
+    max_width = preset["width"]
     max_height = preset["height"]
 
     send_message({"type": "progress", "percent": 15, "stage": f"Downloading full {quality}…"})
@@ -342,11 +347,11 @@ def handle_full_video(msg):
         raw_template = str(tmp_dir / "video.%(ext)s")
         fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
         fmt = (
-            f"bv[height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[height<={max_height}]{fps_filter}+ba/"
-            f"bv[height<={max_height}][ext=mp4]+ba[ext=m4a]/"
-            f"b[height<={max_height}][ext=mp4]/"
-            f"bv[height<={max_height}]+ba/b[height<={max_height}]/b"
+            f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+            f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+            f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
+            f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
+            f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
         )
         ydl_opts = {
             "quiet": True,

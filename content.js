@@ -9,7 +9,24 @@
   let selectionEnd = null;
   let activeAbort = null;
 
+  function isShortsPage() {
+    return /^\/shorts\//i.test(location.pathname);
+  }
+
   function getVideoElement() {
+    if (isShortsPage()) {
+      const activeReelVideo = document.querySelector("ytd-reel-video-renderer[is-active] video");
+      if (activeReelVideo) return activeReelVideo;
+      // Fallback: pick the video currently centered in the viewport
+      const videos = Array.from(document.querySelectorAll("video")).filter((v) => v.videoWidth > 0);
+      const midY = window.innerHeight / 2;
+      videos.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return Math.abs((ra.top + ra.bottom) / 2 - midY) - Math.abs((rb.top + rb.bottom) / 2 - midY);
+      });
+      if (videos[0]) return videos[0];
+    }
     const main = document.querySelector("video.html5-main-video");
     if (main) return main;
     const videos = Array.from(document.querySelectorAll("video"));
@@ -22,6 +39,19 @@
   }
 
   function getVideoTitle() {
+    if (isShortsPage()) {
+      const shortSelectors = [
+        "ytd-reel-video-renderer[is-active] h2.title",
+        "ytd-reel-video-renderer[is-active] yt-shorts-video-title-view-model",
+        "ytd-reel-video-renderer[is-active] .ytShortsVideoTitleViewModelShortsVideoTitle",
+      ];
+      for (const sel of shortSelectors) {
+        const el = document.querySelector(sel);
+        if (el && el.textContent && el.textContent.trim()) {
+          return el.textContent.replace(/\s+/g, " ").trim();
+        }
+      }
+    }
     const selectors = [
       "h1.ytd-watch-metadata yt-formatted-string",
       "ytd-watch-metadata h1",
@@ -359,6 +389,7 @@
     const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     return {
       onYouTube: Boolean(parsed),
+      isShorts: isShortsPage(),
       videoId: parsed ? parsed.videoId : null,
       url: parsed ? parsed.url : null,
       title: parsed ? getVideoTitle() : "",
