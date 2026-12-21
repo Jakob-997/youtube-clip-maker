@@ -618,7 +618,11 @@
     render();
 
     try {
-      const res = await chrome.runtime.sendMessage({ type: "FAST_PROBE", url });
+      const res = await chrome.runtime.sendMessage({
+        type: "FAST_PROBE",
+        url,
+        fallbackUrl: state.fallbackVideoUrl,
+      });
       if (res && res.ok) {
         if (res.title) state.title = res.title;
         if (res.duration > 0) {
@@ -637,14 +641,19 @@
               : state.availableQualities[state.availableQualities.length - 1];
           }
         }
-        state.probeNote = res.extractor ? `${res.extractor} video detected` : "Video ready";
+        const label = res.extractor && res.extractor !== "generic" ? `${res.extractor} video ready` : "Video stream detected";
+        state.probeNote = label;
       } else {
-        state.probeNote = state.hasVideoElement
-          ? "Using on-page video player"
-          : "Paste a video link or click Download MP4";
+        const cap = await chrome.runtime.sendMessage({ type: "GET_CAPTURED_MEDIA" }).catch(() => null);
+        const streams = (cap && cap.streams) || [];
+        if (streams.length) {
+          state.probeNote = `${streams[0].kind} stream captured — ready to download`;
+        } else {
+          state.probeNote = "Press Play on the video, then click Check (or paste a link)";
+        }
       }
     } catch {
-      state.probeNote = state.hasVideoElement ? "Using on-page video player" : "";
+      state.probeNote = "Press Play on the video, then click Check";
     } finally {
       state.probing = false;
       render();
@@ -785,40 +794,15 @@
         return;
       }
 
-      // Fallback: if native helper isn't installed or site isn't supported by yt-dlp, record the on-page <video>
-      if (activeVideo && window.ClipEncoder && state.duration > 0) {
-        activeAbort = new AbortController();
-        els.fullBtn.textContent = "Recording…";
-        const recStart = clipMode ? state.start : 0;
-        const recEnd = clipMode ? state.end : state.duration;
-        const filename = U.sanitizeFilename(state.title || state.siteName);
-        const rec = await window.ClipEncoder.encodeClip({
-          video: activeVideo,
-          start: recStart,
-          end: recEnd,
-          preset: state.quality === "1080p" ? "gameplay" : "standard",
-          limit: WHATSAPP_FILE_LIMIT,
-          fit: false,
-          signal: activeAbort.signal,
-          onProgress: ({ percent }) => {
-            els.progressFill.style.width = `${Math.max(5, Math.min(99, percent || 0))}%`;
-            els.fullBtn.textContent = `Recording… ${percent || 0}%`;
-          },
-        });
-        await chrome.runtime.sendMessage({ type: "EXPECT_CLIP_DOWNLOAD", filename }).catch(() => {});
-        const blobUrl = URL.createObjectURL(rec.blob);
-        const a = document.createElement("a");
-        a.href = blobUrl;
-        a.download = filename;
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => { a.remove(); URL.revokeObjectURL(blobUrl); }, 30_000);
-        setStatus(`Saved ${filename} (${U.sizeLabel(rec.bytes)})`);
-        return;
+      if (res && res.nativeUnavailable) {
+        throw new Error("Fast downloader helper isn't connected. Run Install on Windows.cmd (or install.sh) and reload the extension.");
       }
 
-      throw new Error((res && res.error) || "Could not download video from this page.");
+      const rawErr = (res && res.error) || "Could not find a downloadable video stream on this page.";
+      if (/Unsupported URL/i.test(rawErr)) {
+        throw new Error("No video stream captured yet — press Play on the video for a moment, then try again.");
+      }
+      throw new Error(rawErr);
     } catch (err) {
       if (state.busyCancelled) setStatus("Download cancelled.");
       else setStatus(err && err.message ? err.message : String(err), true);

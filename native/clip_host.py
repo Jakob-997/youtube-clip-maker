@@ -298,30 +298,76 @@ def tier_for_dim(dim):
     return "4k"
 
 
+def build_target_candidates(msg):
+    """Build ordered list of (url, http_headers) candidates: page URL, direct <video> src, and captured HLS/DASH/MP4 streams."""
+    candidates = []
+    seen = set()
+
+    def add(url, referer="", user_agent=""):
+        u = str(url or "").strip()
+        if not u or u in seen:
+            return
+        seen.add(u)
+        headers = {}
+        if referer:
+            headers["Referer"] = str(referer)
+        if user_agent:
+            headers["User-Agent"] = str(user_agent)
+        candidates.append((u, headers))
+
+    page_url = str(msg.get("url") or "").strip()
+    add(page_url)
+
+    for stream in msg.get("capturedStreams") or []:
+        if isinstance(stream, dict) and stream.get("url"):
+            add(stream.get("url"), stream.get("referer") or page_url, stream.get("userAgent") or "")
+
+    fallback_url = str(msg.get("fallbackUrl") or "").strip()
+    if fallback_url:
+        add(fallback_url, page_url)
+
+    return candidates
+
+
 def handle_probe(msg):
     try:
         import yt_dlp
     except ImportError as exc:
         raise RuntimeError("yt-dlp is not installed. Run the installer script to set it up.") from exc
 
-    url = str(msg.get("url") or "").strip()
-    if not url:
+    candidates = build_target_candidates(msg)
+    if not candidates:
         raise RuntimeError("No URL provided.")
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "no_color": True,
-        "noplaylist": True,
-        "socket_timeout": 15,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = None
+    last_err = None
+    matched_url = candidates[0][0]
+
+    for target_url, headers in candidates:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "no_color": True,
+            "noplaylist": True,
+            "socket_timeout": 15,
+        }
+        if headers:
+            ydl_opts["http_headers"] = headers
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                extracted = ydl.extract_info(target_url, download=False)
+            if extracted:
+                info = extracted
+                matched_url = target_url
+                break
+        except Exception as exc:
+            last_err = exc
 
     if not info:
+        if last_err:
+            raise last_err
         raise RuntimeError("No downloadable video found at this URL.")
 
-    # If a playlist/gallery entry is returned, inspect the first entry
     if info.get("entries"):
         entries = [e for e in info["entries"] if e]
         if entries:
@@ -359,6 +405,7 @@ def handle_probe(msg):
         "has60fps": has_60,
         "fps60Qualities": [t for t in tier_order if t in fps60],
         "extractor": info.get("extractor_key") or info.get("extractor") or "",
+        "matchedUrl": matched_url,
     })
 
 
@@ -439,8 +486,10 @@ def handle_clip(msg):
             "retries": 2,
         }
 
-        def try_download(target_url, with_ranges):
+        def try_download(target_url, headers, with_ranges):
             opts = dict(base_opts)
+            if headers:
+                opts["http_headers"] = headers
             if with_ranges:
                 opts["download_ranges"] = download_range_func(None, [(pad_start, pad_end)])
                 opts["force_keyframes_at_cuts"] = False
@@ -449,13 +498,13 @@ def handle_clip(msg):
 
         info = None
         last_err = None
-        urls_to_try = [url] + ([fallback_url] if fallback_url and fallback_url != url else [])
-        for target in urls_to_try:
+        candidates = build_target_candidates(msg)
+        for target, headers in candidates:
             for with_ranges in (True, False):
                 for leftover in tmp_dir.glob("section.*"):
                     leftover.unlink(missing_ok=True)
                 try:
-                    info = try_download(target, with_ranges)
+                    info = try_download(target, headers, with_ranges)
                     downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("section.")]
                     if downloaded:
                         used_range_download = with_ranges
@@ -566,12 +615,15 @@ def handle_full_video(msg):
 
         info = None
         last_err = None
-        urls_to_try = [url] + ([fallback_url] if fallback_url and fallback_url != url else [])
-        for target in urls_to_try:
+        candidates = build_target_candidates(msg)
+        for target, headers in candidates:
             for leftover in tmp_dir.glob("video.*"):
                 leftover.unlink(missing_ok=True)
+            opts = dict(ydl_opts)
+            if headers:
+                opts["http_headers"] = headers
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(target, download=True)
                 downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("video.")]
                 if downloaded:
@@ -617,7 +669,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.3.0",
+                "version": "1.4.0",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })

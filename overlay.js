@@ -1171,21 +1171,7 @@
         }
 
         if (fastRes && fastRes.nativeUnavailable) {
-          els.downloadBtn.textContent = "Recording…";
-          const res = await B.recordSelection({
-            title: state.title,
-            start: state.start,
-            end: state.end,
-            preset: state.quality === "1080p" ? "gameplay" : "standard",
-            limit: WHATSAPP_FILE_LIMIT,
-            fit: false,
-            onProgress: ({ percent }) => {
-              els.progressFill.style.width = `${Math.max(0, Math.min(100, percent || 0))}%`;
-              els.downloadBtn.textContent = `Recording… ${percent || 0}%`;
-            },
-          });
-          setStatus(`Saved (${U.sizeLabel(res.bytes)})`);
-          return;
+          throw new Error("Fast downloader helper isn't connected. Run Install on Windows.cmd (or install.sh) and reload the extension.");
         }
 
         throw new Error((fastRes && fastRes.error) || "Download failed.");

@@ -22,6 +22,110 @@ let companionWindowId = null;
 let activeNativePort = null;
 let cancelRequested = false;
 
+// Track real HLS (.m3u8), DASH (.mpd), and direct MP4/WebM media URLs per tab
+const tabMediaMap = new Map();
+const pendingHeadersMap = new Map();
+
+function classifyMediaUrl(url, contentType = "") {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  // Skip YouTube internal playback chunks (yt-dlp handles YouTube page URLs natively)
+  if (/(?:googlevideo\.com|youtube\.com\/videoplayback)/i.test(url)) return null;
+  // Skip tiny individual media segments
+  if (/\.(?:ts|m4s|cmfv|cmfa|vtt|srt|jpg|jpeg|png|webp|gif|svg|css|js)(?:$|\?)/i.test(url)) return null;
+  if (/(?:\/seg[-_]?\d|\/chunk[-_]?\d|init\.mp4|range=\d)/i.test(url)) return null;
+
+  const ct = String(contentType || "").toLowerCase();
+  if (/\.m3u8(?:$|\?)/i.test(url) || ct.includes("mpegurl")) return "HLS";
+  if (/\.mpd(?:$|\?)/i.test(url) || ct.includes("dash+xml")) return "DASH";
+  if (/\.(?:mp4|m4v|mov|webm)(?:$|\?)/i.test(url) || ct.startsWith("video/")) return "MP4";
+  return null;
+}
+
+function recordTabMedia(tabId, entry) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  let list = tabMediaMap.get(tabId);
+  if (!list) {
+    list = [];
+    tabMediaMap.set(tabId, list);
+  }
+  const idx = list.findIndex((item) => item.url === entry.url);
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...entry, ts: Date.now() };
+  } else {
+    list.unshift({ ...entry, ts: Date.now() });
+    if (list.length > 12) list.length = 12;
+  }
+  // Prefer master playlists (HLS/DASH) ahead of generic files, most recent first
+  list.sort((a, b) => {
+    const score = (x) => (x.kind === "HLS" || x.kind === "DASH" ? 2 : 1);
+    if (score(b) !== score(a)) return score(b) - score(a);
+    return b.ts - a.ts;
+  });
+}
+
+if (chrome.webRequest) {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    (details) => {
+      if (details.tabId < 0) return;
+      let referer = "";
+      let userAgent = "";
+      for (const h of details.requestHeaders || []) {
+        const name = (h.name || "").toLowerCase();
+        if (name === "referer") referer = h.value || "";
+        else if (name === "user-agent") userAgent = h.value || "";
+      }
+      const kind = classifyMediaUrl(details.url);
+      if (kind) {
+        recordTabMedia(details.tabId, { url: details.url, referer, userAgent, kind });
+      } else if (details.type === "media" || details.type === "xmlhttprequest" || details.type === "other") {
+        pendingHeadersMap.set(details.requestId, { referer, userAgent });
+        if (pendingHeadersMap.size > 400) {
+          const firstKey = pendingHeadersMap.keys().next().value;
+          pendingHeadersMap.delete(firstKey);
+        }
+      }
+    },
+    { urls: ["<all_urls>"] },
+    ["requestHeaders", "extraHeaders"]
+  );
+
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      const hdrs = pendingHeadersMap.get(details.requestId);
+      pendingHeadersMap.delete(details.requestId);
+      if (details.tabId < 0) return;
+      let contentType = "";
+      for (const h of details.responseHeaders || []) {
+        if ((h.name || "").toLowerCase() === "content-type") {
+          contentType = h.value || "";
+          break;
+        }
+      }
+      const kind = classifyMediaUrl(details.url, contentType);
+      if (kind) {
+        recordTabMedia(details.tabId, {
+          url: details.url,
+          referer: (hdrs && hdrs.referer) || details.initiator || "",
+          userAgent: (hdrs && hdrs.userAgent) || "",
+          kind,
+        });
+      }
+    },
+    { urls: ["<all_urls>"] },
+    ["responseHeaders"]
+  );
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMediaMap.delete(tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    tabMediaMap.delete(tabId);
+  }
+});
+
 function isYouTubeUrl(url) {
   return Boolean(url && /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\//i.test(url));
 }
@@ -204,10 +308,15 @@ function runNativeClip(payload, senderTabId, sendResponse) {
     finish({ ok: false, nativeUnavailable: unavailable, error: errMsg });
   });
 
+  const capturedStreams = senderTabId && !isYouTubeUrl(payload.url)
+    ? (tabMediaMap.get(senderTabId) || []).slice(0, 6)
+    : [];
+
   port.postMessage({
     action: payload.fullVideo ? "full" : "clip",
     url: payload.url,
     fallbackUrl: payload.fallbackUrl || "",
+    capturedStreams,
     title: payload.title,
     start: payload.start,
     end: payload.end,
@@ -501,15 +610,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "GET_CAPTURED_MEDIA") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    sendResponse({ streams: tabId ? (tabMediaMap.get(tabId) || []) : [] });
+    return;
+  }
+
   if (msg.type === "FAST_PROBE") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    const capturedStreams = tabId && !isYouTubeUrl(msg.url) ? (tabMediaMap.get(tabId) || []).slice(0, 6) : [];
     try {
-      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "probe", url: msg.url }, (resp) => {
-        if (chrome.runtime.lastError || !resp || !resp.ok) {
-          sendResponse({ ok: false });
-        } else {
-          sendResponse(resp);
+      chrome.runtime.sendNativeMessage(
+        NATIVE_HOST,
+        { action: "probe", url: msg.url, fallbackUrl: msg.fallbackUrl || "", capturedStreams },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) {
+            sendResponse({ ok: false, error: resp && resp.error ? resp.error : "" });
+          } else {
+            sendResponse(resp);
+          }
         }
-      });
+      );
     } catch {
       sendResponse({ ok: false });
     }
