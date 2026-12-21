@@ -1,6 +1,6 @@
 # YouTube Clip Maker
 
-A lightweight Manifest V3 browser extension for **any Chromium-based browser** (Vivaldi, Chrome, Brave, Edge, Opera, Arc, Chromium) on **Windows, macOS, and Linux** — clip YouTube videos and YouTube Shorts right beside the player with fast `yt-dlp` + `FFmpeg` downloads.
+A lightweight Manifest V3 browser extension for **any Chromium-based browser** (Vivaldi, Chrome, Brave, Edge, Opera, Arc, Chromium) on **Windows, macOS, and Linux** — clip and download videos from **YouTube, YouTube Shorts, and 1,000+ other websites** (X/Twitter, Reddit, TikTok, Instagram, Twitch, Vimeo, Kick, Rumble, direct video links, and more) with fast `yt-dlp` + `FFmpeg` downloads.
 
 ## Install
 
@@ -23,6 +23,7 @@ Turn on **Developer mode** on your browser's Extensions page, click **Load unpac
 
 - **Right-sidebar card on YouTube Watch**: Click the **`✂`** button in YouTube's player bar (or the extension toolbar icon). Automatically exits Theater mode when opened and restores Theater mode when closed.
 - **Full YouTube Shorts support**: Click **`✂ Clip Short`** on any Short to open a draggable side card with an interactive scrub bar, active-reel sync, and true vertical resolution (`1080×1920`, etc.).
+- **Works on ANY website (1,000+ sites)**: Click the extension icon in your toolbar — or **right-click any video/page/link → `Clip / Download video`** — on X/Twitter, Reddit, TikTok, Instagram, Twitch, Vimeo, news sites, or direct `.mp4` links. Auto-probes available resolutions/60fps via `yt-dlp`, lets you download the full video or trim a clip range on the page, and falls back to the `<video>` source URL or built-in browser recording automatically.
 - **Native scrub-bar highlight**: Highlights your `[start → end]` clip directly on YouTube's progress bar.
 - **Smart chapters**: Auto-detects chapters (including auto-generated chapters), auto-selects the current chapter when opened, and includes a live **`Use current chapter (...)`** button.
 - **Fast, keyboard-friendly trimming**:

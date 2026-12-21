@@ -127,10 +127,10 @@ def send_message(payload):
         _PROTO_OUT.flush()
 
 
-def sanitize_name(title):
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(title or "youtube-clip"))
+def sanitize_name(title, default="video"):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(title or default))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()[:80]
-    return cleaned or "youtube-clip"
+    return cleaned or default
 
 
 def get_downloads_dir():
@@ -284,6 +284,84 @@ def run_ffmpeg_with_progress(args, total_duration, pct_start=60, pct_end=97):
         raise RuntimeError(detail)
 
 
+def tier_for_dim(dim):
+    if not dim or dim <= 0:
+        return None
+    if dim < 600:
+        return "480p"
+    if dim < 900:
+        return "720p"
+    if dim < 1260:
+        return "1080p"
+    if dim < 1800:
+        return "1440p"
+    return "4k"
+
+
+def handle_probe(msg):
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("yt-dlp is not installed. Run the installer script to set it up.") from exc
+
+    url = str(msg.get("url") or "").strip()
+    if not url:
+        raise RuntimeError("No URL provided.")
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "no_color": True,
+        "noplaylist": True,
+        "socket_timeout": 15,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info:
+        raise RuntimeError("No downloadable video found at this URL.")
+
+    # If a playlist/gallery entry is returned, inspect the first entry
+    if info.get("entries"):
+        entries = [e for e in info["entries"] if e]
+        if entries:
+            info = entries[0]
+
+    tier_order = ["480p", "720p", "1080p", "1440p", "4k"]
+    found = set()
+    fps60 = set()
+    has_60 = False
+
+    for f in info.get("formats") or []:
+        if not isinstance(f, dict):
+            continue
+        if f.get("vcodec") == "none":
+            continue
+        w = f.get("width") or 0
+        h = f.get("height") or 0
+        short_side = min(w, h) if (w and h) else (h or w)
+        tier = tier_for_dim(short_side)
+        if not tier:
+            continue
+        found.add(tier)
+        if (f.get("fps") or 0) >= 48:
+            has_60 = True
+            fps60.add(tier)
+
+    qualities = [t for t in tier_order if t in found]
+    duration = float(info.get("duration") or 0)
+    send_message({
+        "type": "done",
+        "ok": True,
+        "title": info.get("title") or "",
+        "duration": duration if duration > 0 else 0,
+        "qualities": qualities,
+        "has60fps": has_60,
+        "fps60Qualities": [t for t in tier_order if t in fps60],
+        "extractor": info.get("extractor_key") or info.get("extractor") or "",
+    })
+
+
 def format_selector(max_width, max_height, fps):
     fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
     return (
@@ -291,7 +369,7 @@ def format_selector(max_width, max_height, fps):
         f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
         f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
         f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
-        f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
+        f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b[height<={max_height}]/b"
     )
 
 
@@ -308,6 +386,7 @@ def handle_clip(msg):
     ffmpeg_dir = str(Path(ffmpeg_exe).parent)
 
     url = str(msg.get("url") or "").strip()
+    fallback_url = str(msg.get("fallbackUrl") or "").strip()
     start = float(msg.get("start") or 0)
     end = float(msg.get("end") or 0)
     quality = str(msg.get("quality") or "1080p")
@@ -315,7 +394,7 @@ def handle_clip(msg):
     bitrate_scale = max(0.4, min(2.5, float(msg.get("bitrateScale") or 1.0)))
     fit_limit = msg.get("fitLimit")
     fit_limit = int(fit_limit) if fit_limit else None
-    title = msg.get("title") or "youtube-clip"
+    title = msg.get("title") or "video"
 
     duration = end - start
     if not url or duration < 0.1:
@@ -343,8 +422,9 @@ def handle_clip(msg):
         pad_start = max(0.0, start - 1.0)
         pad_end = end + 1.0
         trim_offset = start - pad_start
+        used_range_download = True
 
-        ydl_opts = {
+        base_opts = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
@@ -354,21 +434,48 @@ def handle_clip(msg):
             "format": format_selector(max_width, max_height, fps),
             "merge_output_format": "mp4",
             "outtmpl": raw_template,
-            "download_ranges": download_range_func(None, [(pad_start, pad_end)]),
-            "force_keyframes_at_cuts": False,
             "progress_hooks": [make_ytdlp_progress_hook(12, 58, "Downloading…")],
             "socket_timeout": 20,
             "retries": 2,
         }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info and info.get("title") and title == "youtube-clip":
-                title = info["title"]
+        def try_download(target_url, with_ranges):
+            opts = dict(base_opts)
+            if with_ranges:
+                opts["download_ranges"] = download_range_func(None, [(pad_start, pad_end)])
+                opts["force_keyframes_at_cuts"] = False
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(target_url, download=True)
+
+        info = None
+        last_err = None
+        urls_to_try = [url] + ([fallback_url] if fallback_url and fallback_url != url else [])
+        for target in urls_to_try:
+            for with_ranges in (True, False):
+                for leftover in tmp_dir.glob("section.*"):
+                    leftover.unlink(missing_ok=True)
+                try:
+                    info = try_download(target, with_ranges)
+                    downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("section.")]
+                    if downloaded:
+                        used_range_download = with_ranges
+                        break
+                except Exception as exc:
+                    last_err = exc
+            downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("section.")]
+            if downloaded:
+                break
+
+        if info and info.get("title") and title in ("video", "youtube-clip"):
+            title = info["title"]
+        if not used_range_download:
+            trim_offset = start
 
         downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("section.")]
         if not downloaded:
-            raise RuntimeError("Could not download the selected YouTube section.")
+            if last_err:
+                raise last_err
+            raise RuntimeError("Could not download a video from this page.")
         source_file = downloaded[0]
 
         send_message({"type": "progress", "percent": 60, "stage": "Encoding MP4…"})
@@ -425,9 +532,10 @@ def handle_full_video(msg):
     ffmpeg_dir = str(Path(ffmpeg_exe).parent) if ffmpeg_exe else None
 
     url = str(msg.get("url") or "").strip()
+    fallback_url = str(msg.get("fallbackUrl") or "").strip()
     quality = str(msg.get("quality") or "1080p")
     fps = 60 if int(msg.get("fps") or 30) >= 60 else 30
-    title = msg.get("title") or "youtube-video"
+    title = msg.get("title") or "video"
     if not url:
         raise RuntimeError("Invalid video URL.")
 
@@ -456,14 +564,29 @@ def handle_full_video(msg):
         if ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = ffmpeg_dir
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if info and info.get("title") and title == "youtube-video":
-                title = info["title"]
+        info = None
+        last_err = None
+        urls_to_try = [url] + ([fallback_url] if fallback_url and fallback_url != url else [])
+        for target in urls_to_try:
+            for leftover in tmp_dir.glob("video.*"):
+                leftover.unlink(missing_ok=True)
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(target, download=True)
+                downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("video.")]
+                if downloaded:
+                    break
+            except Exception as exc:
+                last_err = exc
+
+        if info and info.get("title") and title in ("video", "youtube-video"):
+            title = info["title"]
 
         downloaded = [p for p in tmp_dir.iterdir() if p.is_file() and p.name.startswith("video.")]
         if not downloaded:
-            raise RuntimeError("Could not download the video.")
+            if last_err:
+                raise last_err
+            raise RuntimeError("Could not download a video from this page.")
 
         send_message({"type": "progress", "percent": 95, "stage": "Saving MP4…"})
         dest = unique_download_path(sanitize_name(title), suffix="")
@@ -494,7 +617,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.2.0",
+                "version": "1.3.0",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })
@@ -505,6 +628,8 @@ def main():
                 send_message({"ok": True})
             else:
                 send_message({"ok": False, "error": "File not found."})
+        elif action == "probe":
+            handle_probe(msg)
         elif action == "clip":
             handle_clip(msg)
         elif action == "full":

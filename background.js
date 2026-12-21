@@ -9,6 +9,12 @@ const CONTENT_FILES = [
   "content.js",
   "overlay.js",
 ];
+const UNIVERSAL_FILES = [
+  "lib/mp4-muxer.js",
+  "lib/clip-utils.js",
+  "lib/clip-encoder.js",
+  "universal-overlay.js",
+];
 
 let lastClipDownloadId = null;
 let expectedClipFilename = null;
@@ -18,6 +24,68 @@ let cancelRequested = false;
 
 function isYouTubeUrl(url) {
   return Boolean(url && /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\//i.test(url));
+}
+
+function isWebUrl(url) {
+  return Boolean(url && /^https?:\/\//i.test(url));
+}
+
+async function openOverlayOnTab(tab, overrideUrl) {
+  if (!tab || !tab.id) {
+    await openCompanionWindow();
+    return;
+  }
+  if (isYouTubeUrl(tab.url) && (!overrideUrl || isYouTubeUrl(overrideUrl))) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
+      return;
+    } catch {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: CONTENT_FILES });
+        await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
+        return;
+      } catch {}
+    }
+  } else if (isWebUrl(tab.url)) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_UNIVERSAL_OVERLAY", url: overrideUrl || tab.url });
+      return;
+    } catch {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: UNIVERSAL_FILES });
+        await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_UNIVERSAL_OVERLAY", url: overrideUrl || tab.url });
+        return;
+      } catch {}
+    }
+  }
+  await openCompanionWindow();
+}
+
+function registerContextMenus() {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "clip-download-video",
+      title: "Clip / Download video",
+      contexts: ["video", "page", "link"],
+      documentUrlPatterns: ["http://*/*", "https://*/*"],
+    });
+  });
+}
+
+chrome.runtime.onInstalled.addListener(registerContextMenus);
+chrome.runtime.onStartup.addListener(registerContextMenus);
+
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== "clip-download-video") return;
+    const targetUrl =
+      (info.srcUrl && isWebUrl(info.srcUrl) && info.srcUrl) ||
+      (info.linkUrl && isWebUrl(info.linkUrl) && info.linkUrl) ||
+      info.pageUrl ||
+      (tab && tab.url);
+    openOverlayOnTab(tab, targetUrl);
+  });
 }
 
 async function openCompanionWindow() {
@@ -49,27 +117,11 @@ chrome.windows.onRemoved.addListener((windowId) => {
   }
 });
 
-// Clicking the toolbar icon toggles the in-page Clip card on YouTube,
-// or opens the companion window on non-YouTube tabs (e.g. for local files).
+// Clicking the toolbar icon opens the YouTube Clip card on YouTube,
+// the Universal Video Downloader overlay on any other website,
+// or the companion window on restricted browser pages (e.g. new tab / local files).
 chrome.action.onClicked.addListener(async (tab) => {
-  if (tab && tab.id && isYouTubeUrl(tab.url)) {
-    try {
-      await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
-      return;
-    } catch {
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: CONTENT_FILES,
-        });
-        await chrome.tabs.sendMessage(tab.id, { type: "TOGGLE_OVERLAY" });
-        return;
-      } catch {
-        // Fall through to companion window
-      }
-    }
-  }
-  await openCompanionWindow();
+  await openOverlayOnTab(tab);
 });
 
 chrome.downloads.onCreated.addListener((item) => {
@@ -79,14 +131,14 @@ chrome.downloads.onCreated.addListener((item) => {
   if (
     expectedClipFilename &&
     (filename.endsWith(expectedClipFilename.toLowerCase()) ||
-      url.startsWith("blob:https://www.youtube.com/") ||
+      url.startsWith("blob:http") ||
       url.startsWith("blob:chrome-extension://"))
   ) {
     lastClipDownloadId = item.id;
     chrome.runtime.sendMessage({ type: "DOWNLOAD_TRACKED", downloadId: item.id }).catch(() => {});
     chrome.tabs.query({ active: true, windowType: "normal" }, (tabs) => {
       for (const tab of tabs || []) {
-        if (tab.id && isYouTubeUrl(tab.url)) {
+        if (tab.id && isWebUrl(tab.url)) {
           chrome.tabs.sendMessage(tab.id, { type: "DOWNLOAD_TRACKED", downloadId: item.id }).catch(() => {});
         }
       }
@@ -155,6 +207,7 @@ function runNativeClip(payload, senderTabId, sendResponse) {
   port.postMessage({
     action: payload.fullVideo ? "full" : "clip",
     url: payload.url,
+    fallbackUrl: payload.fallbackUrl || "",
     title: payload.title,
     start: payload.start,
     end: payload.end,
@@ -436,6 +489,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "NATIVE_PING") {
     try {
       chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "ping" }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          sendResponse({ ok: false });
+        } else {
+          sendResponse(resp);
+        }
+      });
+    } catch {
+      sendResponse({ ok: false });
+    }
+    return true;
+  }
+
+  if (msg.type === "FAST_PROBE") {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "probe", url: msg.url }, (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.ok) {
           sendResponse({ ok: false });
         } else {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "YouTube Clip Maker",
-  "version": "1.2.0",
-  "description": "Fast YouTube & Shorts clip maker for Chromium browsers (Vivaldi, Chrome, Brave, Edge).",
+  "version": "1.3.0",
+  "description": "Clip & download videos from YouTube, Shorts, and 1,000+ websites (X, Reddit, TikTok, Twitch, Vimeo, and more).",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA42/t8vmW6g0D6uil0HnUcLMIV9I0Q1UicWO7byleQd7SfIwl0SI9f3NA3hA1e9DxHTT7ELkoUOCtrTZuraOXAM0SWjSAjaTB0a713MDZfrGcxByFkxbD8joV98Cu0Qb9vK1K6TRBTvskshAKEimc2ExSKz0LgjH+6jegU9ssAf0bneZro/BzqbppOqqslmglZoQpV4brAcJwvKNZ+2EBwNpgyhkZIfQwfiX9mKtHJza1a59QFis/9PcyZATgd0El5udq1iFkJkOvEqoWGcHyQLUQwNHZDq7QBakJn4O3aQS6+SbDPjGnZy2lSm99D+YEJP2uOlsWSgjTLVit80M3GwIDAQAB",
   "icons": {
     "16": "icons/icon16.png",
@@ -32,7 +32,8 @@
     "downloads",
     "storage",
     "scripting",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus"
   ],
   "host_permissions": [
     "*://*.youtube.com/*",
