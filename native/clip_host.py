@@ -298,6 +298,17 @@ def tier_for_dim(dim):
     return "4k"
 
 
+def apply_auth_and_runtime_opts(ydl_opts, tmp_dir, msg):
+    """Attach ephemeral Netscape cookiefile (if provided) and Node.js JS runtime if installed."""
+    cookies_txt = msg.get("cookiesTxt")
+    if isinstance(cookies_txt, str) and cookies_txt.strip():
+        cookie_path = tmp_dir / "cookies.txt"
+        cookie_path.write_text(cookies_txt, encoding="utf-8")
+        ydl_opts["cookiefile"] = str(cookie_path)
+    if shutil.which("node"):
+        ydl_opts["js_runtimes"] = {"node": {}}
+
+
 def build_target_candidates(msg):
     """Build ordered list of (url, http_headers) candidates: page URL, direct <video> src, and captured HLS/DASH/MP4 streams."""
     candidates = []
@@ -343,25 +354,28 @@ def handle_probe(msg):
     last_err = None
     matched_url = candidates[0][0]
 
-    for target_url, headers in candidates:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "no_color": True,
-            "noplaylist": True,
-            "socket_timeout": 15,
-        }
-        if headers:
-            ydl_opts["http_headers"] = headers
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                extracted = ydl.extract_info(target_url, download=False)
-            if extracted:
-                info = extracted
-                matched_url = target_url
-                break
-        except Exception as exc:
-            last_err = exc
+    with tempfile.TemporaryDirectory(prefix="ytprobe-") as tmp:
+        tmp_dir = Path(tmp)
+        for target_url, headers in candidates:
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "no_color": True,
+                "noplaylist": True,
+                "socket_timeout": 15,
+            }
+            apply_auth_and_runtime_opts(ydl_opts, tmp_dir, msg)
+            if headers:
+                ydl_opts["http_headers"] = headers
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    extracted = ydl.extract_info(target_url, download=False)
+                if extracted:
+                    info = extracted
+                    matched_url = target_url
+                    break
+            except Exception as exc:
+                last_err = exc
 
     if not info:
         if last_err:
@@ -485,6 +499,7 @@ def handle_clip(msg):
             "socket_timeout": 20,
             "retries": 2,
         }
+        apply_auth_and_runtime_opts(base_opts, tmp_dir, msg)
 
         def try_download(target_url, headers, with_ranges):
             opts = dict(base_opts)
@@ -612,6 +627,7 @@ def handle_full_video(msg):
         }
         if ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = ffmpeg_dir
+        apply_auth_and_runtime_opts(ydl_opts, tmp_dir, msg)
 
         info = None
         last_err = None
@@ -669,7 +685,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.4.0",
+                "version": "1.4.1",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })

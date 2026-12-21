@@ -250,11 +250,39 @@ chrome.downloads.onCreated.addListener((item) => {
   }
 });
 
-function runNativeClip(payload, senderTabId, sendResponse) {
+async function getNetscapeCookies(targetUrl) {
+  if (!chrome.cookies || !targetUrl || !/^https?:\/\//i.test(targetUrl)) return "";
+  try {
+    let list = [];
+    if (isYouTubeUrl(targetUrl) || /^https?:\/\/youtu\.be\//i.test(targetUrl)) {
+      list = await chrome.cookies.getAll({ domain: "youtube.com" });
+    } else {
+      list = await chrome.cookies.getAll({ url: targetUrl });
+    }
+    if (!list || !list.length) return "";
+    const lines = ["# Netscape HTTP Cookie File"];
+    for (const c of list) {
+      if (!c || !c.name) continue;
+      const domain = !c.hostOnly && !c.domain.startsWith(".") ? "." + c.domain : c.domain;
+      const flag = domain.startsWith(".") ? "TRUE" : "FALSE";
+      const path = c.path || "/";
+      const secure = c.secure ? "TRUE" : "FALSE";
+      const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
+      lines.push(`${domain}\t${flag}\t${path}\t${secure}\t${expiry}\t${c.name}\t${c.value}`);
+    }
+    return lines.join("\n") + "\n";
+  } catch {
+    return "";
+  }
+}
+
+async function runNativeClip(payload, senderTabId, sendResponse) {
   if (activeNativePort) {
     sendResponse({ ok: false, error: "Another download is already running." });
     return;
   }
+
+  const cookiesTxt = await getNetscapeCookies(payload.url);
 
   let settled = false;
   let port;
@@ -317,6 +345,7 @@ function runNativeClip(payload, senderTabId, sendResponse) {
     url: payload.url,
     fallbackUrl: payload.fallbackUrl || "",
     capturedStreams,
+    cookiesTxt,
     title: payload.title,
     start: payload.start,
     end: payload.end,
@@ -619,21 +648,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "FAST_PROBE") {
     const tabId = sender && sender.tab && sender.tab.id;
     const capturedStreams = tabId && !isYouTubeUrl(msg.url) ? (tabMediaMap.get(tabId) || []).slice(0, 6) : [];
-    try {
-      chrome.runtime.sendNativeMessage(
-        NATIVE_HOST,
-        { action: "probe", url: msg.url, fallbackUrl: msg.fallbackUrl || "", capturedStreams },
-        (resp) => {
-          if (chrome.runtime.lastError || !resp || !resp.ok) {
-            sendResponse({ ok: false, error: resp && resp.error ? resp.error : "" });
-          } else {
-            sendResponse(resp);
+    getNetscapeCookies(msg.url).then((cookiesTxt) => {
+      try {
+        chrome.runtime.sendNativeMessage(
+          NATIVE_HOST,
+          { action: "probe", url: msg.url, fallbackUrl: msg.fallbackUrl || "", capturedStreams, cookiesTxt },
+          (resp) => {
+            if (chrome.runtime.lastError || !resp || !resp.ok) {
+              sendResponse({ ok: false, error: resp && resp.error ? resp.error : "" });
+            } else {
+              sendResponse(resp);
+            }
           }
-        }
-      );
-    } catch {
-      sendResponse({ ok: false });
-    }
+        );
+      } catch {
+        sendResponse({ ok: false });
+      }
+    });
     return true;
   }
 
