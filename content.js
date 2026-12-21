@@ -1,4 +1,4 @@
-/* YouTube content script: reads metadata/chapters, controls playback, and records MP4 clips */
+/* YouTube content script: reads metadata/chapters/formats, controls playback, and fallback browser recording */
 (function () {
   "use strict";
 
@@ -13,11 +13,21 @@
     return /^\/shorts\//i.test(location.pathname);
   }
 
+  function getActivePlayerElement() {
+    if (isShortsPage()) {
+      return (
+        document.querySelector("ytd-reel-video-renderer[is-active] #shorts-player") ||
+        document.querySelector("ytd-reel-video-renderer[is-active] .html5-video-player") ||
+        document.querySelector("#shorts-player")
+      );
+    }
+    return document.querySelector("#movie_player") || document.querySelector(".html5-video-player");
+  }
+
   function getVideoElement() {
     if (isShortsPage()) {
       const activeReelVideo = document.querySelector("ytd-reel-video-renderer[is-active] video");
       if (activeReelVideo) return activeReelVideo;
-      // Fallback: pick the video currently centered in the viewport
       const videos = Array.from(document.querySelectorAll("video")).filter((v) => v.videoWidth > 0);
       const midY = window.innerHeight / 2;
       videos.sort((a, b) => {
@@ -30,12 +40,28 @@
     const main = document.querySelector("video.html5-main-video");
     if (main) return main;
     const videos = Array.from(document.querySelectorAll("video"));
-    return videos.sort((a, b) => (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight))[0] || null;
+    return videos.sort((a, b) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0] || null;
   }
 
   function isAdPlaying() {
-    const player = document.querySelector(".html5-video-player");
+    const player = getActivePlayerElement();
     return Boolean(player && (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")));
+  }
+
+  function isLiveStream() {
+    if (isShortsPage()) return false;
+    const player = getActivePlayerElement();
+    if (!player) return false;
+    const badge = player.querySelector(".ytp-live-badge");
+    if (badge && badge.offsetParent !== null && !badge.hasAttribute("disabled")) {
+      const style = getComputedStyle(badge);
+      if (style.display !== "none" && style.visibility !== "hidden") {
+        // Active live badge without a DVR/VOD finite duration or explicitly live
+        const video = getVideoElement();
+        if (!video || !Number.isFinite(video.duration)) return true;
+      }
+    }
+    return false;
   }
 
   function getVideoTitle() {
@@ -105,34 +131,6 @@
     return result;
   }
 
-  function extractChaptersFromDom(duration) {
-    const raw = [];
-    // 1. Macro markers / chapters panel items
-    const items = document.querySelectorAll("ytd-macro-markers-list-item-renderer");
-    for (const item of items) {
-      const timeEl = item.querySelector("#time");
-      const titleEl = item.querySelector("h4.macro-markers, #details h4");
-      if (!timeEl) continue;
-      const start = window.ClipUtils.parseTime(timeEl.textContent || "");
-      if (Number.isFinite(start)) {
-        raw.push({
-          title: (titleEl && titleEl.textContent) || "Chapter",
-          start_time: start,
-        });
-      }
-    }
-    if (raw.length >= 2) return normalizeChapters(raw, duration);
-
-    // 2. Description text in live DOM
-    const descEl = document.querySelector("#description-inline-expander, ytd-text-inline-expander, #description");
-    if (descEl && descEl.innerText) {
-      const fromDesc = extractChaptersFromDescription(descEl.innerText, duration);
-      if (fromDesc.length >= 2) return fromDesc;
-    }
-
-    return [];
-  }
-
   function extractChaptersFromDescription(description, duration) {
     if (!description || typeof description !== "string") return [];
     const lines = description.split(/\r?\n/);
@@ -151,6 +149,31 @@
     }
     if (raw.length < 2) return [];
     return normalizeChapters(raw, duration);
+  }
+
+  function extractChaptersFromDom(duration) {
+    const raw = [];
+    const items = document.querySelectorAll("ytd-macro-markers-list-item-renderer");
+    for (const item of items) {
+      const timeEl = item.querySelector("#time");
+      const titleEl = item.querySelector("h4.macro-markers, #details h4");
+      if (!timeEl) continue;
+      const start = window.ClipUtils.parseTime(timeEl.textContent || "");
+      if (Number.isFinite(start)) {
+        raw.push({
+          title: (titleEl && titleEl.textContent) || "Chapter",
+          start_time: start,
+        });
+      }
+    }
+    if (raw.length >= 2) return normalizeChapters(raw, duration);
+
+    const descEl = document.querySelector("#description-inline-expander, ytd-text-inline-expander, #description");
+    if (descEl && descEl.innerText) {
+      const fromDesc = extractChaptersFromDescription(descEl.innerText, duration);
+      if (fromDesc.length >= 2) return fromDesc;
+    }
+    return [];
   }
 
   function extractJsonAfter(html, marker) {
@@ -189,7 +212,7 @@
     if (!obj) return "";
     if (typeof obj === "string") return obj;
     if (typeof obj.simpleText === "string") return obj.simpleText;
-    if (Array.isArray(obj.runs)) return obj.runs.map((r) => r && r.text ? r.text : "").join("");
+    if (Array.isArray(obj.runs)) return obj.runs.map((r) => (r && r.text ? r.text : "")).join("");
     return "";
   }
 
@@ -214,13 +237,31 @@
     if (node.macroMarkersListItemRenderer) {
       const m = node.macroMarkersListItemRenderer;
       const title = readYtText(m.title).trim();
-      const timeStr = readYtText(m.timeDescription).trim();
-      const start = window.ClipUtils.parseTime(timeStr);
+      const start = window.ClipUtils.parseTime(readYtText(m.timeDescription).trim());
       if (title && Number.isFinite(start) && start >= 0) {
         const key = `${Math.round(start)}:${title}`;
         if (!seen.has(key)) {
           seen.add(key);
           out.push({ title, start_time: start });
+        }
+      }
+    }
+    if (node.markersList && Array.isArray(node.markersList.markers)) {
+      for (const mk of node.markersList.markers) {
+        if (!mk || typeof mk !== "object") continue;
+        const startMs = Number(mk.startMillis);
+        const durMs = Number(mk.durationMillis);
+        const title = readYtText(mk.title).trim();
+        if (title && Number.isFinite(startMs) && startMs >= 0) {
+          const key = `${Math.round(startMs / 1000)}:${title}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({
+              title,
+              start_time: startMs / 1000,
+              end_time: Number.isFinite(durMs) && durMs > 0 ? (startMs + durMs) / 1000 : undefined,
+            });
+          }
         }
       }
     }
@@ -230,7 +271,6 @@
   }
 
   function extractChaptersFromHtml(html, duration) {
-    // 1. Parse ytInitialData and walk for chapterRenderer / macroMarkersListItemRenderer
     const initialData =
       extractJsonAfter(html, "var ytInitialData =") ||
       extractJsonAfter(html, 'window["ytInitialData"] =') ||
@@ -244,7 +284,6 @@
       }
     }
 
-    // 2. Parse ytInitialPlayerResponse for videoDetails.shortDescription timestamps
     const playerResp =
       extractJsonAfter(html, "var ytInitialPlayerResponse =") ||
       extractJsonAfter(html, "ytInitialPlayerResponse =");
@@ -253,7 +292,6 @@
       const fromDesc = extractChaptersFromDescription(desc, duration);
       if (fromDesc.length >= 2) return fromDesc;
     }
-
     return [];
   }
 
@@ -262,10 +300,10 @@
     const video = getVideoElement();
     const liveDur = duration || (video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0);
 
-    // 1. Ask background to read YouTube's live MAIN-world player/SPA chapter data
+    // 1. Live MAIN-world player/SPA chapter data (verified against expected videoId)
     try {
-      const res = await chrome.runtime.sendMessage({ type: "GET_YT_CHAPTERS" });
-      if (res && Array.isArray(res.raw) && res.raw.length >= 2) {
+      const res = await chrome.runtime.sendMessage({ type: "GET_YT_CHAPTERS", videoId });
+      if (res && res.videoMatch !== false && Array.isArray(res.raw) && res.raw.length >= 2) {
         const effDur = liveDur || res.duration || 0;
         const normalized = normalizeChapters(res.raw, effDur);
         if (normalized.length) {
@@ -275,7 +313,7 @@
       }
     } catch {}
 
-    // 2. Fallback: DOM / cached / HTML fetch
+    // 2. Fallback: DOM / cache / same-origin HTML fetch
     const domChapters = extractChaptersFromDom(liveDur);
     if (domChapters.length) {
       chapterCache.set(videoId, domChapters);
@@ -301,7 +339,7 @@
     return [];
   }
 
-  // Enforce selection playback pause
+  // Enforce selection playback auto-pause
   setInterval(() => {
     if (selectionEnd === null) return;
     const video = getVideoElement();
@@ -314,7 +352,7 @@
       video.currentTime = selectionEnd;
       selectionEnd = null;
     }
-  }, 60);
+  }, 50);
 
   function triggerBlobDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
@@ -387,6 +425,8 @@
     const parsed = window.ClipUtils.canonicalYouTubeUrl(location.href);
     const video = getVideoElement();
     const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const adPlaying = isAdPlaying();
+    const live = isLiveStream();
     return {
       onYouTube: Boolean(parsed),
       isShorts: isShortsPage(),
@@ -396,17 +436,19 @@
       duration,
       currentTime: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
       paused: video ? video.paused : true,
-      ready: Boolean(video && duration > 0 && !isAdPlaying()),
-      adPlaying: isAdPlaying(),
+      previewing: selectionEnd !== null && Boolean(video && !video.paused),
+      ready: Boolean(video && duration > 0 && !adPlaying && !live),
+      adPlaying,
+      isLive: live,
     };
   }
 
-  async function getAvailableFormats() {
+  async function getAvailableFormats(videoId) {
     try {
-      const res = await chrome.runtime.sendMessage({ type: "GET_YT_FORMATS" });
+      const res = await chrome.runtime.sendMessage({ type: "GET_YT_FORMATS", videoId });
       if (res && Array.isArray(res.qualities)) return res;
     } catch {}
-    return { qualities: [], has60fps: false, fps60Qualities: [] };
+    return { ready: false, qualities: [], has60fps: false, fps60Qualities: [] };
   }
 
   // Expose isolated-world bridge for overlay.js
@@ -441,6 +483,11 @@
         return true;
       }
       return false;
+    },
+    stopSelection() {
+      const video = getVideoElement();
+      selectionEnd = null;
+      if (video && !video.paused) video.pause();
     },
     recordSelection,
     cancelRecord,

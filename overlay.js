@@ -1,4 +1,4 @@
-/* Native YouTube Clip Sidebar Card: docked at top of #secondary with Theater Mode auto-toggle */
+/* Native YouTube & Shorts Clip Sidebar Card — polished UX, live format detection, Theater auto-toggle */
 (function () {
   "use strict";
 
@@ -35,6 +35,9 @@
     duration: 0,
     position: 0,
     ready: false,
+    adPlaying: false,
+    isLive: false,
+    previewing: false,
     chapters: [],
     selectedChapterIdx: "",
     start: 0,
@@ -47,16 +50,21 @@
     has60fps: false,
     fps60Qualities: [],
     formatsLoadedFor: null,
+    formatRetryCount: 0,
     userChangedQuality: false,
     busy: false,
+    busyCancelled: false,
     lastFilePath: null,
     lastDownloadId: null,
+    draggingShortsHandle: null,
   };
 
   let host = null;
   let shadow = null;
   let els = {};
   let rangeHighlight = null;
+  let shortsFab = null;
+  let formatRetryTimer = null;
 
   const CARD_CSS = `
     :host {
@@ -66,13 +74,14 @@
       z-index: 20;
       width: 100%;
       margin: 0 0 18px;
-      font-family: "Roboto", "Segoe UI", system-ui, sans-serif;
+      font-family: "Roboto", "Segoe UI", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
     :host(.shorts-floating) {
       position: fixed;
       right: 22px;
       top: 80px;
-      width: 340px;
+      width: 344px;
       max-width: calc(100vw - 24px);
       max-height: calc(100vh - 104px);
       overflow-y: auto;
@@ -81,43 +90,58 @@
     }
     .card {
       --ink: #f3f7f5;
-      --dim: #a8b9b0;
-      --line: rgba(56, 193, 134, 0.36);
-      --line-soft: rgba(255, 255, 255, 0.14);
+      --dim: #a3b6ac;
+      --line: rgba(56, 193, 134, 0.38);
+      --line-soft: rgba(255, 255, 255, 0.13);
       --surface: #141c19;
-      --field: #202c27;
+      --field: #1e2a25;
+      --field-hover: #263630;
       --green: #38c186;
-      --mint: rgba(56, 193, 134, 0.22);
-      --on-green: #061a11;
+      --mint: rgba(56, 193, 134, 0.2);
+      --on-green: #051910;
+      --warn-bg: rgba(255, 209, 122, 0.11);
       --warn: #ffd17a;
+      --warn-line: rgba(255, 209, 122, 0.3);
       --error: #ff9e96;
+      --danger-bg: rgba(255, 110, 100, 0.15);
+      --danger-line: rgba(255, 130, 120, 0.4);
       position: relative;
       overflow: hidden;
       color: var(--ink);
       background: var(--surface);
       border: 1.5px solid var(--line);
       border-radius: 14px;
-      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
       padding: 16px;
       font-size: 14px;
       line-height: 1.4;
       display: grid;
-      gap: 14px;
+      gap: 13px;
       box-sizing: border-box;
+      animation: ytcm-enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     .card[data-theme="light"] {
       --ink: #0f1f18;
       --dim: #4c6157;
-      --line: rgba(20, 100, 74, 0.36);
-      --line-soft: rgba(0, 0, 0, 0.14);
+      --line: rgba(20, 100, 74, 0.34);
+      --line-soft: rgba(0, 0, 0, 0.12);
       --surface: #f4faf7;
       --field: #ffffff;
+      --field-hover: #edf6f1;
       --green: #14644a;
       --mint: #d6f0e4;
       --on-green: #ffffff;
+      --warn-bg: #fff6e0;
       --warn: #8a5300;
+      --warn-line: #f0ca78;
       --error: #b3261e;
-      box-shadow: 0 6px 20px rgba(14, 42, 30, 0.12);
+      --danger-bg: #fdeceb;
+      --danger-line: #e5a39e;
+      box-shadow: 0 8px 24px rgba(14, 42, 30, 0.12);
+    }
+    @keyframes ytcm-enter {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
     }
     *, *::before, *::after { box-sizing: border-box; }
     [hidden] { display: none !important; }
@@ -126,31 +150,46 @@
       position: absolute;
       top: 0;
       left: 0;
-      height: 4px;
+      height: 3.5px;
       width: 0%;
-      background: var(--green);
-      transition: width 140ms ease;
+      background: linear-gradient(90deg, var(--green), #7ef0bc, var(--green));
+      background-size: 200% 100%;
+      transition: width 160ms ease;
+    }
+    .top-progress.active {
+      animation: ytcm-shimmer 1.4s linear infinite;
+    }
+    @keyframes ytcm-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
     }
 
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
       padding-bottom: 10px;
       border-bottom: 1px solid var(--line-soft);
     }
+    :host(.shorts-floating) .header {
+      cursor: grab;
+      user-select: none;
+    }
+    :host(.shorts-floating) .header:active { cursor: grabbing; }
+
     .title-pill {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       font-weight: 700;
-      font-size: 16px;
+      font-size: 15.5px;
       color: var(--green);
+      font-variant-numeric: tabular-nums;
     }
 
     .stack { display: grid; gap: 8px; }
-    .row { display: flex; align-items: center; gap: 8px; }
+    .row { display: flex; align-items: center; gap: 6px; }
     .row.between { justify-content: space-between; }
 
     button, input, select {
@@ -162,7 +201,16 @@
       border: 1px solid var(--line-soft);
       border-radius: 9px;
       background: var(--field);
-      padding: 9px 11px;
+      padding: 8px 11px;
+      transition: border-color 120ms ease, background-color 120ms ease, transform 80ms ease;
+    }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--green);
+      outline-offset: 1px;
+    }
+    select option {
+      background: var(--surface);
+      color: var(--ink);
     }
     button {
       font-weight: 600;
@@ -177,7 +225,10 @@
       border-color: var(--green);
       background: var(--mint);
     }
-    button:disabled { opacity: 0.45; cursor: default; }
+    button:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+    button:disabled { opacity: 0.42; cursor: default; }
     button[aria-pressed="true"] {
       border-color: var(--green);
       background: var(--mint);
@@ -191,6 +242,7 @@
     #chapter-select {
       width: 100%;
       text-overflow: ellipsis;
+      cursor: pointer;
     }
     .chapter-current-btn {
       width: 100%;
@@ -198,6 +250,54 @@
       border-color: var(--line);
       padding: 7px 10px;
       font-size: 13px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Compact timeline scrub bar shown on Shorts (where YouTube lacks .ytp-progress-bar) */
+    .shorts-timeline {
+      position: relative;
+      height: 24px;
+      display: flex;
+      align-items: center;
+      user-select: none;
+      touch-action: none;
+      cursor: pointer;
+    }
+    .shorts-bar {
+      position: relative;
+      width: 100%;
+      height: 9px;
+      border-radius: 5px;
+      background: var(--field);
+      border: 1px solid var(--line-soft);
+      overflow: hidden;
+    }
+    .shorts-sel {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      background: var(--mint);
+      border-inline: 2px solid var(--green);
+    }
+    .shorts-playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--ink);
+      pointer-events: none;
+    }
+    .shorts-handle {
+      position: absolute;
+      top: 50%;
+      width: 13px;
+      height: 19px;
+      border-radius: 4px;
+      background: var(--green);
+      border: 2px solid var(--surface);
+      transform: translate(-50%, -50%);
+      cursor: ew-resize;
     }
 
     .points {
@@ -228,18 +328,29 @@
       font-size: 15px;
       padding: 8px;
     }
-
-    .quick-row {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr) auto;
-      gap: 6px;
+    .time-input.invalid {
+      border-color: var(--error);
+      color: var(--error);
     }
+
     .pill {
-      padding: 7px 10px;
+      padding: 6px 10px;
       font-size: 13px;
       color: var(--dim);
     }
     .pill:hover:not(:disabled) { color: var(--ink); }
+    .pill.active-preview {
+      color: var(--green);
+      border-color: var(--green);
+      background: var(--mint);
+    }
+
+    .icon-pill {
+      padding: 6px 8px;
+      font-size: 13px;
+      color: var(--dim);
+    }
+    .icon-pill:hover:not(:disabled) { color: var(--ink); }
 
     .summary-row {
       display: flex;
@@ -248,10 +359,11 @@
       gap: 8px;
       font-size: 13px;
       color: var(--dim);
+      font-variant-numeric: tabular-nums;
     }
     .adv-box {
       display: grid;
-      gap: 10px;
+      gap: 11px;
       padding: 11px;
       border: 1px solid var(--line-soft);
       border-radius: 10px;
@@ -261,11 +373,11 @@
       background: rgba(0, 0, 0, 0.03);
     }
     .adv-label {
-      font-size: 11.5px;
-      font-weight: 650;
+      font-size: 11px;
+      font-weight: 700;
       color: var(--dim);
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.05em;
     }
     .seg {
       display: grid;
@@ -289,9 +401,10 @@
       font-size: 13.5px;
     }
     .q-btn small {
-      font-size: 12px;
+      font-size: 11.5px;
       opacity: 0.8;
       font-weight: 500;
+      font-variant-numeric: tabular-nums;
     }
 
     .actions {
@@ -304,7 +417,7 @@
       color: var(--on-green);
       border-color: var(--green);
       padding: 11px 16px;
-      font-size: 15px;
+      font-size: 14.5px;
       font-weight: 700;
     }
     button.primary:hover:not(:disabled) {
@@ -312,25 +425,42 @@
       background: var(--green);
       color: var(--on-green);
     }
+    button.cancel-btn {
+      color: var(--error);
+      border-color: var(--danger-line);
+      background: var(--danger-bg);
+      padding: 11px 13px;
+      font-size: 13.5px;
+    }
+    button.cancel-btn:hover:not(:disabled) {
+      border-color: var(--error);
+      background: var(--danger-bg);
+      filter: brightness(1.1);
+    }
 
     .close-btn {
       border: 0;
       background: transparent;
       color: var(--dim);
-      padding: 5px 9px;
-      font-size: 16px;
+      padding: 5px 8px;
+      font-size: 15px;
     }
-    .close-btn:hover { color: var(--ink); background: var(--field); }
+    .close-btn:hover { color: var(--ink); background: var(--field-hover); }
 
     .warn {
       font-size: 12.5px;
       color: var(--warn);
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-line);
+      border-radius: 8px;
+      padding: 7px 10px;
       font-weight: 500;
     }
     .status {
       font-size: 13px;
       color: var(--green);
       font-weight: 600;
+      overflow-wrap: anywhere;
     }
     .status.error { color: var(--error); }
     .link-btn {
@@ -340,12 +470,17 @@
       padding: 2px 4px;
       font-size: 13px;
       text-decoration: underline;
+      flex-shrink: 0;
     }
     .link-btn:hover { background: transparent; filter: brightness(1.12); }
   `;
 
   function isShortsPage() {
     return /^\/shorts\//i.test(location.pathname);
+  }
+
+  function isDarkTheme() {
+    return document.documentElement.hasAttribute("dark");
   }
 
   function isTheaterMode() {
@@ -387,29 +522,39 @@
         <div class="card" id="card">
           <div class="top-progress" id="progress-fill"></div>
 
-          <div class="header">
+          <div class="header" id="header">
             <span class="title-pill" id="clip-len">✂ Clip · 0:30</span>
             <div class="row">
+              <button type="button" class="icon-pill" id="copy-link-btn" title="Copy timed YouTube link">🔗</button>
               <button type="button" class="pill" id="preview-btn" title="Preview clip">▶ Preview</button>
               <button type="button" class="close-btn" id="close-btn" title="Close (Esc)">✕</button>
             </div>
           </div>
 
-          <div class="chapter-row">
+          <div class="chapter-row" id="chapter-row">
             <select id="chapter-select" aria-label="Select chapter">
-              <option value="">No chapters</option>
+              <option value="">No chapters in this video</option>
             </select>
             <button type="button" class="chapter-current-btn" id="this-chapter" hidden>Use current chapter</button>
           </div>
 
+          <div class="shorts-timeline" id="shorts-timeline" hidden>
+            <div class="shorts-bar">
+              <div class="shorts-sel" id="shorts-sel"></div>
+              <div class="shorts-playhead" id="shorts-playhead"></div>
+            </div>
+            <div class="shorts-handle" id="shorts-handle-start" title="Drag start"></div>
+            <div class="shorts-handle" id="shorts-handle-end" title="Drag end"></div>
+          </div>
+
           <div class="points">
             <div class="point">
-              <button type="button" class="here-btn" id="from-here" title="Set start to current playback time (hotkey: [)">Start here <kbd>[</kbd></button>
-              <input type="text" class="time-input" id="start-input" value="0:00" aria-label="Start time">
+              <button type="button" class="here-btn" id="from-here" title="Set start to current time (hotkey: [)">Start here <kbd>[</kbd></button>
+              <input type="text" class="time-input" id="start-input" value="0:00" aria-label="Start time" title="Arrow Up/Down: ±1s (Shift: ±5s)">
             </div>
             <div class="point">
-              <button type="button" class="here-btn" id="to-here" title="Set end to current playback time (hotkey: ])">End here <kbd>]</kbd></button>
-              <input type="text" class="time-input" id="end-input" value="0:30" aria-label="End time">
+              <button type="button" class="here-btn" id="to-here" title="Set end to current time (hotkey: ])">End here <kbd>]</kbd></button>
+              <input type="text" class="time-input" id="end-input" value="0:30" aria-label="End time" title="Arrow Up/Down: ±1s (Shift: ±5s)">
             </div>
           </div>
 
@@ -453,6 +598,7 @@
           <div class="actions">
             <button type="button" class="primary" id="download-btn">Download MP4 clip</button>
             <button type="button" class="pill" id="full-btn" title="Download entire video at selected quality">Full video</button>
+            <button type="button" class="cancel-btn" id="cancel-btn" hidden title="Cancel active download">Cancel</button>
           </div>
 
           <div class="row between" id="foot" hidden>
@@ -465,10 +611,18 @@
       const q = (id) => shadow.getElementById(id);
       els = {
         card: q("card"),
+        header: q("header"),
         progressFill: q("progress-fill"),
         clipLen: q("clip-len"),
+        copyLinkBtn: q("copy-link-btn"),
+        chapterRow: q("chapter-row"),
         chapterSelect: q("chapter-select"),
         thisChapter: q("this-chapter"),
+        shortsTimeline: q("shorts-timeline"),
+        shortsSel: q("shorts-sel"),
+        shortsPlayhead: q("shorts-playhead"),
+        shortsHandleStart: q("shorts-handle-start"),
+        shortsHandleEnd: q("shorts-handle-end"),
         fromHere: q("from-here"),
         toHere: q("to-here"),
         startInput: q("start-input"),
@@ -486,6 +640,7 @@
         status: q("status"),
         revealBtn: q("reveal-btn"),
         fullBtn: q("full-btn"),
+        cancelBtn: q("cancel-btn"),
         downloadBtn: q("download-btn"),
       };
       for (const item of QUALITIES) {
@@ -501,7 +656,14 @@
     }
 
     const floating = isShortsPage() || anchor === document.body;
+    const wasFloating = host.classList.contains("shorts-floating");
     host.classList.toggle("shorts-floating", floating);
+    if (!floating && wasFloating) {
+      host.style.left = "";
+      host.style.top = "";
+      host.style.right = "";
+      host.style.bottom = "";
+    }
     if (host.parentElement !== anchor) {
       if (floating) anchor.appendChild(host);
       else anchor.prepend(host);
@@ -536,6 +698,14 @@
     rangeHighlight.style.width = `${Math.max(0.4, endPct - startPct)}%`;
   }
 
+  function updatePlayerButtonVisual() {
+    const btn = document.querySelector(".yt-clip-maker-btn");
+    if (btn) {
+      btn.style.color = state.open ? "#38c186" : "";
+      btn.setAttribute("aria-pressed", String(state.open));
+    }
+  }
+
   function setStatus(msg, isError = false) {
     if (!els.status) return;
     els.status.textContent = msg || "";
@@ -559,6 +729,12 @@
     setRange(ch.start_time, ch.end_time, seek);
   }
 
+  function isEditingTimeInput() {
+    if (!shadow) return false;
+    const active = shadow.activeElement;
+    return active === els.startInput || active === els.endInput;
+  }
+
   function setRange(start, end, seek = false) {
     const dur = state.duration || Infinity;
     state.start = Math.max(0, Math.min(start, dur));
@@ -566,27 +742,46 @@
     state.valid = state.end - state.start >= U.MIN_CLIP_DURATION;
     state.lastFilePath = null;
     state.lastDownloadId = null;
-    if (els.startInput) els.startInput.value = U.stamp(state.start);
-    if (els.endInput) els.endInput.value = U.stamp(state.end);
+    if (els.startInput && shadow.activeElement !== els.startInput) {
+      els.startInput.value = U.stamp(state.start);
+      els.startInput.classList.remove("invalid");
+    }
+    if (els.endInput && shadow.activeElement !== els.endInput) {
+      els.endInput.value = U.stamp(state.end);
+      els.endInput.classList.remove("invalid");
+    }
     setStatus("");
     if (seek) B.seek(state.start);
     render();
   }
 
-  function validateInputs() {
+  function validateInputs(seekTarget = null) {
     const s = U.parseTime(els.startInput.value);
     const e = U.parseTime(els.endInput.value);
     const max = state.duration || Infinity;
-    if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e < s || e > max + 0.002 || e - s < U.MIN_CLIP_DURATION) {
+    const okStart = Number.isFinite(s) && s >= 0 && s <= max + 0.002;
+    const okEnd = Number.isFinite(e) && e >= 0 && e <= max + 0.002;
+    const valid = okStart && okEnd && e - s >= U.MIN_CLIP_DURATION;
+
+    els.startInput.classList.toggle("invalid", !valid && !okStart);
+    els.endInput.classList.toggle("invalid", !valid && (!okEnd || e < s));
+
+    if (!valid) {
       state.valid = false;
-      setStatus("Check start and end times.", true);
+      setStatus("Enter a valid start & end time within the video.", true);
       render();
       return;
     }
     state.start = s;
     state.end = e;
     state.valid = true;
+    state.selectedChapterIdx = "";
+    if (els.chapterSelect) els.chapterSelect.value = "";
+    els.startInput.value = U.stamp(s);
+    els.endInput.value = U.stamp(e);
     setStatus("");
+    if (seekTarget === "start") B.seek(s);
+    else if (seekTarget === "end") B.seek(e);
     render();
   }
 
@@ -622,11 +817,23 @@
 
   function render() {
     updateScrubBarHighlight();
+    updatePlayerButtonVisual();
     if (!host || !state.open) return;
 
-    els.card.dataset.theme = document.documentElement.hasAttribute("dark") ? "dark" : "light";
-    if (els.chapterSelect && els.chapterSelect.parentElement) {
-      els.chapterSelect.parentElement.hidden = isShortsPage();
+    const onShorts = isShortsPage();
+    els.card.dataset.theme = isDarkTheme() ? "dark" : "light";
+    els.chapterRow.hidden = onShorts;
+    els.shortsTimeline.hidden = !onShorts || !state.duration;
+
+    if (onShorts && state.duration > 0) {
+      const startPct = Math.max(0, Math.min(100, (state.start / state.duration) * 100));
+      const endPct = Math.max(startPct, Math.min(100, (state.end / state.duration) * 100));
+      const playPct = Math.max(0, Math.min(100, (state.position / state.duration) * 100));
+      els.shortsSel.style.left = `${startPct}%`;
+      els.shortsSel.style.width = `${Math.max(0.8, endPct - startPct)}%`;
+      els.shortsHandleStart.style.left = `${startPct}%`;
+      els.shortsHandleEnd.style.left = `${endPct}%`;
+      els.shortsPlayhead.style.left = `${playPct}%`;
     }
 
     const clipLen = state.valid ? Math.max(0, state.end - state.start) : 0;
@@ -636,14 +843,18 @@
     els.endInput.disabled = !state.ready || state.busy;
     els.fromHere.disabled = !state.ready || state.busy;
     els.toHere.disabled = !state.ready || state.busy;
+    els.copyLinkBtn.disabled = !state.url || !state.valid || state.busy;
     els.previewBtn.disabled = !state.ready || !state.valid || state.busy;
+    els.previewBtn.textContent = state.previewing ? "⏹ Stop" : "▶ Preview";
+    els.previewBtn.classList.toggle("active-preview", state.previewing);
+
     els.chapterSelect.disabled = state.busy || !state.chapters.length;
     els.thisChapter.disabled = state.busy || !state.chapters.length;
     if (state.chapters.length) {
       const curIdx = findChapterIndexAt(state.position);
       const curCh = curIdx >= 0 ? state.chapters[curIdx] : null;
       els.thisChapter.textContent = curCh
-        ? `Use current chapter (${curCh.title.length > 26 ? curCh.title.slice(0, 25) + "…" : curCh.title})`
+        ? `Use current chapter (${curCh.title.length > 28 ? curCh.title.slice(0, 27) + "…" : curCh.title})`
         : "Use current chapter";
     }
 
@@ -687,18 +898,28 @@
     const brSuffix = state.bitrateMode === "standard" ? "" : ` · ${brObj.label}`;
     els.summaryText.textContent = `${selectedLabel} · ${state.fps} fps${brSuffix}${clipLen ? ` · ~${U.sizeLabel(selectedBytes)}` : ""}`;
 
-    if (clipLen > 0 && selectedBytes > WHATSAPP_FILE_LIMIT) {
+    // Friendly notices for live streams / ads / WhatsApp limits
+    if (state.isLive) {
       els.waWarn.hidden = false;
-      els.waWarn.textContent = "⚠ Over 2 GB WhatsApp file limit";
+      els.waWarn.textContent = "Live streams can't be clipped while broadcasting.";
+    } else if (state.adPlaying) {
+      els.waWarn.hidden = false;
+      els.waWarn.textContent = "Waiting for ad to finish…";
+    } else if (clipLen > 0 && selectedBytes > WHATSAPP_FILE_LIMIT) {
+      els.waWarn.hidden = false;
+      els.waWarn.textContent = "⚠ Over 2 GB WhatsApp file limit — pick a lower quality or shorter clip.";
     } else if (clipLen > 0 && selectedBytes > WHATSAPP_VIDEO_LIMIT) {
       els.waWarn.hidden = false;
-      els.waWarn.textContent = "⚠ Over 64 MB — send as a file in WhatsApp (up to 2 GB)";
+      els.waWarn.textContent = "⚠ Over 64 MB — send as a file in WhatsApp (up to 2 GB).";
     } else {
       els.waWarn.hidden = true;
     }
 
+    els.progressFill.classList.toggle("active", state.busy);
     els.downloadBtn.disabled = !state.ready || !state.valid || state.busy;
+    els.fullBtn.hidden = state.busy;
     els.fullBtn.disabled = !state.ready || state.busy;
+    els.cancelBtn.hidden = !state.busy;
     if (!state.busy) els.downloadBtn.textContent = "Download MP4 clip";
     els.revealBtn.hidden = !(state.lastFilePath || state.lastDownloadId);
     els.foot.hidden = !els.status.textContent && els.revealBtn.hidden;
@@ -726,8 +947,28 @@
     els.closeBtn.addEventListener("click", () => toggle(false));
     els.fromHere.addEventListener("click", markStartHere);
     els.toHere.addEventListener("click", markEndHere);
+
     els.previewBtn.addEventListener("click", () => {
-      if (state.valid) B.playSelection(state.start, state.end);
+      if (state.previewing) {
+        B.stopSelection();
+        state.previewing = false;
+        render();
+      } else if (state.valid) {
+        B.playSelection(state.start, state.end);
+        state.previewing = true;
+        render();
+      }
+    });
+
+    els.copyLinkBtn.addEventListener("click", async () => {
+      if (!state.url || !state.valid) return;
+      const text = U.formatShareText({ title: state.title, url: state.url, start: state.start });
+      try {
+        await navigator.clipboard.writeText(text);
+        setStatus("Link copied at " + U.stamp(Math.floor(state.start)) + ".");
+      } catch {
+        setStatus("Could not access clipboard.", true);
+      }
     });
 
     els.chapterSelect.addEventListener("change", () => {
@@ -741,11 +982,80 @@
       if (idx >= 0) selectChapterByIndex(idx, false);
     });
 
-    for (const input of [els.startInput, els.endInput]) {
-      input.addEventListener("change", validateInputs);
+    // Draggable header when floating on Shorts
+    let dragOffset = null;
+    els.header.addEventListener("pointerdown", (e) => {
+      if (!host.classList.contains("shorts-floating") || e.target.closest("button")) return;
+      const rect = host.getBoundingClientRect();
+      dragOffset = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      els.header.setPointerCapture(e.pointerId);
+    });
+    els.header.addEventListener("pointermove", (e) => {
+      if (!dragOffset) return;
+      const x = Math.max(8, Math.min(window.innerWidth - host.offsetWidth - 8, e.clientX - dragOffset.x));
+      const y = Math.max(56, Math.min(window.innerHeight - 60, e.clientY - dragOffset.y));
+      host.style.left = `${x}px`;
+      host.style.top = `${y}px`;
+      host.style.right = "auto";
+      host.style.bottom = "auto";
+    });
+    els.header.addEventListener("pointerup", () => { dragOffset = null; });
+
+    // Interactive Shorts timeline scrubbing & handle dragging
+    const shortsTimeAt = (clientX) => {
+      const rect = els.shortsTimeline.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * (state.duration || 0);
+    };
+    els.shortsHandleStart.addEventListener("pointerdown", (e) => {
+      if (state.busy || !state.duration) return;
+      e.stopPropagation();
+      state.draggingShortsHandle = "start";
+      els.shortsTimeline.setPointerCapture(e.pointerId);
+    });
+    els.shortsHandleEnd.addEventListener("pointerdown", (e) => {
+      if (state.busy || !state.duration) return;
+      e.stopPropagation();
+      state.draggingShortsHandle = "end";
+      els.shortsTimeline.setPointerCapture(e.pointerId);
+    });
+    els.shortsTimeline.addEventListener("pointerdown", (e) => {
+      if (state.busy || !state.duration) return;
+      state.draggingShortsHandle = "playhead";
+      els.shortsTimeline.setPointerCapture(e.pointerId);
+      B.seek(shortsTimeAt(e.clientX));
+    });
+    els.shortsTimeline.addEventListener("pointermove", (e) => {
+      if (!state.draggingShortsHandle || !state.duration) return;
+      const t = Math.round(shortsTimeAt(e.clientX) * 100) / 100;
+      if (state.draggingShortsHandle === "start") {
+        setRange(Math.min(t, Math.max(0, state.end - 0.5)), state.end, true);
+      } else if (state.draggingShortsHandle === "end") {
+        setRange(state.start, Math.max(t, Math.min(state.duration, state.start + 0.5)), false);
+      } else {
+        B.seek(t);
+      }
+    });
+    els.shortsTimeline.addEventListener("pointerup", () => { state.draggingShortsHandle = null; });
+
+    // Start / End inputs with ArrowUp/ArrowDown ±1s (Shift: ±5s) fine-tuning
+    for (const [which, input] of [["start", els.startInput], ["end", els.endInput]]) {
+      input.addEventListener("change", () => validateInputs(which));
       input.addEventListener("keydown", (e) => {
         e.stopPropagation();
-        if (e.key === "Enter") input.blur();
+        if (e.key === "Enter") {
+          validateInputs(which);
+          input.blur();
+          return;
+        }
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          e.preventDefault();
+          const step = (e.shiftKey ? 5 : 1) * (e.key === "ArrowUp" ? 1 : -1);
+          const curVal = U.parseTime(input.value);
+          if (!Number.isFinite(curVal)) return;
+          const next = Math.max(0, Math.min(state.duration || Infinity, Math.round((curVal + step) * 100) / 100));
+          input.value = U.stamp(next);
+          validateInputs(which);
+        }
       });
       input.addEventListener("keyup", (e) => e.stopPropagation());
     }
@@ -773,12 +1083,21 @@
       });
     }
 
+    els.cancelBtn.addEventListener("click", () => {
+      if (!state.busy) return;
+      state.busyCancelled = true;
+      els.downloadBtn.textContent = "Cancelling…";
+      chrome.runtime.sendMessage({ type: "FAST_CLIP_CANCEL" }).catch(() => {});
+      B.cancelRecord();
+    });
+
     els.fullBtn.addEventListener("click", async () => {
       if (state.busy || !state.url) return;
       state.busy = true;
+      state.busyCancelled = false;
       state.lastFilePath = null;
       state.lastDownloadId = null;
-      els.progressFill.style.width = "12%";
+      els.progressFill.style.width = "10%";
       els.downloadBtn.textContent = "Downloading full…";
       setStatus("");
       render();
@@ -792,6 +1111,10 @@
           quality: state.quality,
           fps: state.fps,
         });
+        if (state.busyCancelled) {
+          setStatus("Download cancelled.");
+          return;
+        }
         if (!res || !res.ok) {
           throw new Error((res && res.error) || "Full video download failed.");
         }
@@ -799,9 +1122,11 @@
         state.lastFilePath = res.path || null;
         setStatus(`Saved full (${U.sizeLabel(res.bytes)})`);
       } catch (err) {
-        setStatus(err && err.message ? err.message : String(err), true);
+        if (state.busyCancelled) setStatus("Download cancelled.");
+        else setStatus(err && err.message ? err.message : String(err), true);
       } finally {
         state.busy = false;
+        state.busyCancelled = false;
         setTimeout(() => {
           if (!state.busy && els.progressFill) els.progressFill.style.width = "0%";
         }, 1200);
@@ -812,9 +1137,10 @@
     els.downloadBtn.addEventListener("click", async () => {
       if (state.busy || !state.valid) return;
       state.busy = true;
+      state.busyCancelled = false;
       state.lastFilePath = null;
       state.lastDownloadId = null;
-      els.progressFill.style.width = "12%";
+      els.progressFill.style.width = "10%";
       els.downloadBtn.textContent = "Downloading…";
       setStatus("");
       render();
@@ -831,6 +1157,11 @@
           fps: state.fps,
           bitrateScale: brObj.scale,
         });
+
+        if (state.busyCancelled) {
+          setStatus("Download cancelled.");
+          return;
+        }
 
         if (fastRes && fastRes.ok) {
           els.progressFill.style.width = "100%";
@@ -859,9 +1190,11 @@
 
         throw new Error((fastRes && fastRes.error) || "Download failed.");
       } catch (err) {
-        setStatus(err && err.message ? err.message : String(err), true);
+        if (state.busyCancelled) setStatus("Download cancelled.");
+        else setStatus(err && err.message ? err.message : String(err), true);
       } finally {
         state.busy = false;
+        state.busyCancelled = false;
         setTimeout(() => {
           if (!state.busy && els.progressFill) els.progressFill.style.width = "0%";
         }, 1200);
@@ -880,6 +1213,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (!state.open || state.busy) return;
+    if (isEditingTimeInput()) return;
     const tag = (e.target && e.target.tagName) || "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {
       return;
@@ -899,16 +1233,14 @@
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || !msg.type) return;
-    if (msg.type === "FAST_CLIP_PROGRESS" && state.busy && els.progressFill) {
-      els.progressFill.style.width = `${Math.max(8, Math.min(96, msg.percent || 0))}%`;
+    if (msg.type === "FAST_CLIP_PROGRESS" && state.busy && !state.busyCancelled && els.progressFill) {
+      els.progressFill.style.width = `${Math.max(8, Math.min(98, msg.percent || 0))}%`;
       els.downloadBtn.textContent = msg.stage || "Working…";
     } else if (msg.type === "DOWNLOAD_TRACKED" && msg.downloadId) {
       state.lastDownloadId = msg.downloadId;
       render();
     }
   });
-
-  let shortsFab = null;
 
   function ensureShortsButton() {
     const onShorts = isShortsPage() && Boolean(U.canonicalYouTubeUrl(location.href));
@@ -922,12 +1254,6 @@
       shortsFab.id = "yt-clip-maker-shorts-fab";
       shortsFab.title = "Clip YouTube Short";
       shortsFab.setAttribute("aria-label", "Clip YouTube Short");
-      shortsFab.style.cssText =
-        "position:fixed;right:22px;bottom:24px;z-index:2147483635;" +
-        "display:inline-flex;align-items:center;gap:7px;padding:10px 15px;" +
-        "border-radius:999px;border:1.5px solid rgba(56,193,134,0.6);" +
-        "background:rgba(20,28,25,0.94);color:#38c186;font:600 13.5px/1 'Roboto','Segoe UI',sans-serif;" +
-        "cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,0.42);backdrop-filter:blur(10px);";
       shortsFab.innerHTML =
         `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg><span>Clip Short</span>`;
       shortsFab.addEventListener("click", (e) => {
@@ -936,7 +1262,14 @@
       });
       document.body.appendChild(shortsFab);
     }
-    shortsFab.style.display = state.open ? "none" : "inline-flex";
+    const dark = isDarkTheme();
+    shortsFab.style.cssText =
+      "position:fixed;right:22px;bottom:24px;z-index:2147483635;" +
+      "display:" + (state.open ? "none" : "inline-flex") + ";align-items:center;gap:7px;padding:10px 15px;" +
+      "border-radius:999px;border:1.5px solid " + (dark ? "rgba(56,193,134,0.6)" : "rgba(20,100,74,0.5)") + ";" +
+      "background:" + (dark ? "rgba(20,28,25,0.94)" : "rgba(244,250,247,0.96)") + ";" +
+      "color:" + (dark ? "#38c186" : "#14644a") + ";font:600 13.5px/1 'Roboto','Segoe UI',sans-serif;" +
+      "cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0," + (dark ? "0.42" : "0.18") + ");backdrop-filter:blur(10px);";
   }
 
   function ensurePlayerButton() {
@@ -945,34 +1278,40 @@
     const parsed = U.canonicalYouTubeUrl(location.href);
     if (!parsed) return;
     const rightControls = document.querySelector(".ytp-right-controls");
-    if (!rightControls || rightControls.querySelector(".yt-clip-maker-btn")) return;
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "ytp-button yt-clip-maker-btn";
-    btn.title = "Clip YouTube video";
-    btn.setAttribute("aria-label", "Clip YouTube video");
-    btn.style.cssText = "display:inline-flex;align-items:center;justify-content:center;vertical-align:top;";
-    btn.innerHTML = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;margin:auto"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>`;
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      toggle();
-    });
-    rightControls.prepend(btn);
+    if (!rightControls) return;
+    let btn = rightControls.querySelector(".yt-clip-maker-btn");
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ytp-button yt-clip-maker-btn";
+      btn.title = "Clip YouTube video";
+      btn.setAttribute("aria-label", "Clip YouTube video");
+      btn.style.cssText = "display:inline-flex;align-items:center;justify-content:center;vertical-align:top;transition:color 140ms ease;";
+      btn.innerHTML = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block;margin:auto"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>`;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggle();
+      });
+      rightControls.prepend(btn);
+    }
+    updatePlayerButtonVisual();
   }
 
   async function refreshFormats() {
     const vid = state.videoId;
     if (!vid) return;
-    const info = await B.getAvailableFormats();
+    clearTimeout(formatRetryTimer);
+
+    const info = await B.getAvailableFormats(vid);
     if (state.videoId !== vid) return;
-    if (info && Array.isArray(info.qualities) && info.qualities.length) {
+
+    if (info && info.ready && Array.isArray(info.qualities) && info.qualities.length) {
       state.availableQualities = info.qualities;
       state.has60fps = Boolean(info.has60fps);
       state.fps60Qualities = Array.isArray(info.fps60Qualities) ? info.fps60Qualities : [];
       state.formatsLoadedFor = vid;
+      state.formatRetryCount = 0;
 
-      // Default to 1080p / 30fps unless unavailable on this video or user already picked one
       if (!state.userChangedQuality || !state.availableQualities.includes(state.quality)) {
         if (state.availableQualities.includes("1080p")) {
           state.quality = "1080p";
@@ -984,13 +1323,22 @@
         state.fps = 30;
       }
       render();
+    } else if (state.formatRetryCount < 5) {
+      state.formatRetryCount += 1;
+      formatRetryTimer = setTimeout(() => {
+        if (state.videoId === vid && state.formatsLoadedFor !== vid) {
+          refreshFormats();
+        }
+      }, 650);
     }
   }
 
   async function refreshChapters(autoSelectCurrent = false) {
-    if (!state.videoId) return;
-    const chapters = await B.getChapters(state.videoId, state.duration);
-    if (state.videoId && chapters && chapters.length) {
+    const vid = state.videoId;
+    if (!vid) return;
+    const chapters = await B.getChapters(vid, state.duration);
+    if (state.videoId !== vid) return;
+    if (chapters && chapters.length) {
       state.chapters = chapters;
       if (autoSelectCurrent) {
         const idx = findChapterIndexAt(state.position);
@@ -1019,8 +1367,12 @@
     state.duration = cur.duration;
     state.position = cur.currentTime;
     state.ready = cur.ready;
+    state.adPlaying = cur.adPlaying;
+    state.isLive = cur.isLive;
+    state.previewing = cur.previewing;
 
     if (videoChanged) {
+      clearTimeout(formatRetryTimer);
       state.videoId = cur.videoId;
       state.chapters = [];
       state.selectedChapterIdx = "";
@@ -1028,9 +1380,12 @@
       state.has60fps = false;
       state.fps60Qualities = [];
       state.formatsLoadedFor = null;
+      state.formatRetryCount = 0;
       state.quality = "1080p";
       state.fps = 30;
       state.userChangedQuality = false;
+      state.lastFilePath = null;
+      state.lastDownloadId = null;
       const defaultEnd = cur.duration > 0
         ? (isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100))
         : 30;
@@ -1038,7 +1393,7 @@
       renderChapters();
       refreshFormats();
       if (!isShortsPage()) refreshChapters(false);
-    } else if (cur.duration > 0 && state.end > cur.duration + 0.5) {
+    } else if (!isEditingTimeInput() && cur.duration > 0 && state.end > cur.duration + 0.5) {
       setRange(0, isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100), false);
     }
 
@@ -1049,7 +1404,6 @@
     const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !state.open;
 
     if (nextOpen) {
-      // If currently in Theater mode, exit it so the right sidebar appears beside the video
       if (isTheaterMode()) {
         state.wasTheater = true;
         toggleTheaterMode();
@@ -1069,11 +1423,12 @@
         if (idx >= 0) {
           selectChapterByIndex(idx, false);
         }
-      } else if (cur.ready && state.start === 0 && cur.currentTime > 2 && cur.currentTime < cur.duration - 1) {
+      } else if (cur.ready && state.start === 0 && !isShortsPage() && cur.currentTime > 2 && cur.currentTime < cur.duration - 1) {
         const s = Math.floor(cur.currentTime);
         setRange(s, Math.min(cur.duration, s + 30), false);
       }
       if (cur.videoId && state.formatsLoadedFor !== cur.videoId) {
+        state.formatRetryCount = 0;
         refreshFormats();
       }
       if (cur.videoId && !state.chapters.length && !isShortsPage()) {
@@ -1086,9 +1441,9 @@
       state.open = false;
       if (host) host.hidden = true;
       updateScrubBarHighlight();
+      updatePlayerButtonVisual();
       ensureShortsButton();
 
-      // Restore Theater mode if it was active before opening Clip mode
       if (state.wasTheater) {
         state.wasTheater = false;
         if (!isTheaterMode()) {

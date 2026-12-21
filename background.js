@@ -1,4 +1,4 @@
-/* Background service worker for YouTube Clip Maker (Vivaldi & Chromium + Fast Native Host) */
+/* Background service worker for YouTube Clip Maker (All Chromium Browsers + Fast Native Host) */
 "use strict";
 
 const NATIVE_HOST = "com.ytclipmaker.host";
@@ -14,6 +14,7 @@ let lastClipDownloadId = null;
 let expectedClipFilename = null;
 let companionWindowId = null;
 let activeNativePort = null;
+let cancelRequested = false;
 
 function isYouTubeUrl(url) {
   return Boolean(url && /^https?:\/\/(www\.|m\.|music\.)?youtube\.com\//i.test(url));
@@ -48,7 +49,7 @@ chrome.windows.onRemoved.addListener((windowId) => {
   }
 });
 
-// Clicking the toolbar icon toggles the in-page overlay on YouTube,
+// Clicking the toolbar icon toggles the in-page Clip card on YouTube,
 // or opens the companion window on non-YouTube tabs (e.g. for local files).
 chrome.action.onClicked.addListener(async (tab) => {
   if (tab && tab.id && isYouTubeUrl(tab.url)) {
@@ -95,16 +96,22 @@ chrome.downloads.onCreated.addListener((item) => {
 
 function runNativeClip(payload, senderTabId, sendResponse) {
   if (activeNativePort) {
-    sendResponse({ ok: false, error: "Another clip download is already running." });
+    sendResponse({ ok: false, error: "Another download is already running." });
     return;
   }
 
   let settled = false;
   let port;
+  cancelRequested = false;
+
   try {
     port = chrome.runtime.connectNative(NATIVE_HOST);
   } catch (err) {
-    sendResponse({ ok: false, nativeUnavailable: true, error: err && err.message ? err.message : "Native host unavailable." });
+    sendResponse({
+      ok: false,
+      nativeUnavailable: true,
+      error: err && err.message ? err.message : "Native host unavailable.",
+    });
     return;
   }
 
@@ -136,6 +143,10 @@ function runNativeClip(payload, senderTabId, sendResponse) {
   });
 
   port.onDisconnect.addListener(() => {
+    if (cancelRequested) {
+      finish({ ok: false, cancelled: true, error: "Download cancelled." });
+      return;
+    }
     const errMsg = chrome.runtime.lastError ? chrome.runtime.lastError.message : "Fast downloader disconnected.";
     const unavailable = /not found|forbidden|exited/i.test(errMsg);
     finish({ ok: false, nativeUnavailable: unavailable, error: errMsg });
@@ -154,7 +165,7 @@ function runNativeClip(payload, senderTabId, sendResponse) {
   });
 }
 
-function extractMainWorldChapters() {
+function extractMainWorldChapters(expectedVideoId) {
   const readText = (obj) => {
     if (!obj) return "";
     if (typeof obj === "string") return obj;
@@ -173,6 +184,14 @@ function extractMainWorldChapters() {
     }
     return total;
   };
+
+  const player = document.querySelector("#movie_player");
+  const livePr = player && typeof player.getPlayerResponse === "function" ? player.getPlayerResponse() : null;
+  const liveVideoId = livePr && livePr.videoDetails && livePr.videoDetails.videoId;
+  const videoMatch = !expectedVideoId || !liveVideoId || liveVideoId === expectedVideoId;
+  if (!videoMatch) {
+    return { videoMatch: false, raw: [], duration: 0 };
+  }
 
   const raw = [];
   const seen = new Set();
@@ -225,21 +244,31 @@ function extractMainWorldChapters() {
     }
   };
 
-  // 1. Live SPA data from ytd-app / ytd-watch-flexy / ytInitialData
+  // 1. Live SPA data (verify currentWatchEndpoint videoId matches expectedVideoId)
   const app = document.querySelector("ytd-app");
-  if (app && app.data) walk(app.data);
+  const appVid =
+    app && app.data && app.data.endpoint && app.data.endpoint.watchEndpoint && app.data.endpoint.watchEndpoint.videoId;
+  if (app && app.data && (!expectedVideoId || !appVid || appVid === expectedVideoId)) {
+    walk(app.data);
+  }
   if (raw.length < 2) {
     const flexy = document.querySelector("ytd-watch-flexy");
-    if (flexy && flexy.__data) walk(flexy.__data);
+    const flexyVid = flexy && flexy.getAttribute("video-id");
+    if (flexy && flexy.__data && (!expectedVideoId || !flexyVid || flexyVid === expectedVideoId)) {
+      walk(flexy.__data);
+    }
   }
-  if (raw.length < 2 && window.ytInitialData) {
+  const initPrVid =
+    window.ytInitialPlayerResponse &&
+    window.ytInitialPlayerResponse.videoDetails &&
+    window.ytInitialPlayerResponse.videoDetails.videoId;
+  if (raw.length < 2 && window.ytInitialData && (!expectedVideoId || initPrVid === expectedVideoId)) {
     walk(window.ytInitialData);
   }
 
   // 2. Fallback: live playerResponse shortDescription timestamps
   if (raw.length < 2) {
-    const player = document.querySelector("#movie_player");
-    const pr = (player && typeof player.getPlayerResponse === "function" && player.getPlayerResponse()) || window.ytInitialPlayerResponse;
+    const pr = livePr || (initPrVid === expectedVideoId ? window.ytInitialPlayerResponse : null);
     const desc = pr && pr.videoDetails && pr.videoDetails.shortDescription;
     if (typeof desc === "string") {
       const pattern = /^(?:\s*[-•*[(]?\s*)?(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)\s*[)\]]?\s*[-–—:|]?\s*(.+)$/;
@@ -264,12 +293,12 @@ function extractMainWorldChapters() {
 
   const video = document.querySelector("video.html5-main-video") || document.querySelector("video");
   const duration = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-  return { raw, duration };
+  return { videoMatch: true, raw, duration };
 }
 
-function extractMainWorldFormats() {
+function extractMainWorldFormats(expectedVideoId) {
   const tiers = [
-    { id: "480p", min: 400, max: 599 },
+    { id: "480p", min: 144, max: 599 },
     { id: "720p", min: 600, max: 899 },
     { id: "1080p", min: 900, max: 1259 },
     { id: "1440p", min: 1260, max: 1799 },
@@ -293,11 +322,27 @@ function extractMainWorldFormats() {
        document.querySelector("#movie_player"))
     : document.querySelector("#movie_player");
 
-  // 1. Live streamingData formats (most accurate: gives exact width, height, fps)
-  const pr =
-    (player && typeof player.getPlayerResponse === "function" && player.getPlayerResponse()) ||
-    window.ytInitialPlayerResponse;
+  // Verify the live player has transitioned to expectedVideoId (avoid reading stale SPA data)
+  const playerVideoData = player && typeof player.getVideoData === "function" ? player.getVideoData() : null;
+  const playerVid = playerVideoData && playerVideoData.video_id;
+  if (expectedVideoId && playerVid && playerVid !== expectedVideoId) {
+    return { ready: false, qualities: [], has60fps: false, fps60Qualities: [] };
+  }
 
+  let pr = player && typeof player.getPlayerResponse === "function" ? player.getPlayerResponse() : null;
+  const prVid = pr && pr.videoDetails && pr.videoDetails.videoId;
+  if (expectedVideoId && prVid && prVid !== expectedVideoId) {
+    pr = null;
+  }
+  if (!pr && window.ytInitialPlayerResponse) {
+    const initVid =
+      window.ytInitialPlayerResponse.videoDetails && window.ytInitialPlayerResponse.videoDetails.videoId;
+    if (!expectedVideoId || initVid === expectedVideoId) {
+      pr = window.ytInitialPlayerResponse;
+    }
+  }
+
+  // 1. Live streamingData formats (gives exact width, height, fps)
   const sd = pr && pr.streamingData;
   const allFormats = [
     ...(sd && Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : []),
@@ -306,7 +351,6 @@ function extractMainWorldFormats() {
 
   for (const f of allFormats) {
     if (!f || !f.width || !f.height) continue;
-    // Skip audio-only entries
     if (f.mimeType && !/^video\//i.test(f.mimeType)) continue;
     const shortSide = Math.min(Number(f.width), Number(f.height));
     const tier = tierForDim(shortSide);
@@ -341,6 +385,7 @@ function extractMainWorldFormats() {
 
   const ordered = tiers.map((t) => t.id).filter((id) => foundQualities.has(id));
   return {
+    ready: ordered.length > 0,
     qualities: ordered,
     has60fps,
     fps60Qualities: tiers.map((t) => t.id).filter((id) => fps60Qualities.has(id)),
@@ -353,14 +398,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "GET_YT_FORMATS") {
     const tabId = sender && sender.tab && sender.tab.id;
     if (!tabId) {
-      sendResponse({ qualities: [], has60fps: false, fps60Qualities: [] });
+      sendResponse({ ready: false, qualities: [], has60fps: false, fps60Qualities: [] });
       return;
     }
     chrome.scripting.executeScript(
-      { target: { tabId }, world: "MAIN", func: extractMainWorldFormats },
+      { target: { tabId }, world: "MAIN", func: extractMainWorldFormats, args: [msg.videoId || ""] },
       (results) => {
         if (chrome.runtime.lastError || !results || !results[0] || !results[0].result) {
-          sendResponse({ qualities: [], has60fps: false, fps60Qualities: [] });
+          sendResponse({ ready: false, qualities: [], has60fps: false, fps60Qualities: [] });
         } else {
           sendResponse(results[0].result);
         }
@@ -372,14 +417,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "GET_YT_CHAPTERS") {
     const tabId = sender && sender.tab && sender.tab.id;
     if (!tabId) {
-      sendResponse({ raw: [], duration: 0 });
+      sendResponse({ videoMatch: true, raw: [], duration: 0 });
       return;
     }
     chrome.scripting.executeScript(
-      { target: { tabId }, world: "MAIN", func: extractMainWorldChapters },
+      { target: { tabId }, world: "MAIN", func: extractMainWorldChapters, args: [msg.videoId || ""] },
       (results) => {
         if (chrome.runtime.lastError || !results || !results[0] || !results[0].result) {
-          sendResponse({ raw: [], duration: 0 });
+          sendResponse({ videoMatch: true, raw: [], duration: 0 });
         } else {
           sendResponse(results[0].result);
         }
@@ -409,6 +454,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "FAST_CLIP_CANCEL") {
+    cancelRequested = true;
     if (activeNativePort) {
       try { activeNativePort.disconnect(); } catch {}
       activeNativePort = null;

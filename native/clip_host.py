@@ -8,24 +8,27 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import traceback
 from pathlib import Path
 
-# Duplicate real stdout for the Native Messaging binary protocol, then redirect
-# OS fd 1 (stdout) to devnull so yt-dlp / FFmpeg / libraries can NEVER corrupt the stream.
+# Duplicate real stdout exclusively for Native Messaging binary framing, then
+# redirect OS fd 1 (stdout) to devnull so yt-dlp / FFmpeg can NEVER corrupt it.
 _PROTO_OUT = os.fdopen(os.dup(1), "wb", buffering=0)
+_PROTO_LOCK = threading.Lock()
 _DEVNULL_FD = os.open(os.devnull, os.O_WRONLY)
 os.dup2(_DEVNULL_FD, 1)
 os.close(_DEVNULL_FD)
 sys.stdout = open(os.devnull, "w", encoding="utf-8")
 
-# On Windows, ensure binary mode on stdin
 if sys.platform == "win32":
     import msvcrt
     msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
 
 WINDOWS_HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOG_PATH = Path(__file__).with_name("host.log")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 QUALITY_PRESETS = {
     "480p": {"width": 854, "height": 480, "bitrate": 900_000},
@@ -36,13 +39,48 @@ QUALITY_PRESETS = {
 }
 AUDIO_BITRATE = 96_000
 
+_active_proc = None
+_active_proc_lock = threading.Lock()
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", str(text or "")).strip()
+
 
 def log(text):
     try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 262_144:
+            LOG_PATH.unlink(missing_ok=True)
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(text + "\n")
     except OSError:
         pass
+
+
+def start_disconnect_watchdog():
+    """Terminate active FFmpeg subprocess immediately if browser disconnects (Cancel/tab close)."""
+    def watch():
+        try:
+            while True:
+                chunk = sys.stdin.buffer.read(1)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+        with _active_proc_lock:
+            proc = _active_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def find_ffmpeg():
@@ -83,9 +121,10 @@ def read_message():
 
 def send_message(payload):
     encoded = json.dumps(payload).encode("utf-8")
-    _PROTO_OUT.write(struct.pack("<I", len(encoded)))
-    _PROTO_OUT.write(encoded)
-    _PROTO_OUT.flush()
+    with _PROTO_LOCK:
+        _PROTO_OUT.write(struct.pack("<I", len(encoded)))
+        _PROTO_OUT.write(encoded)
+        _PROTO_OUT.flush()
 
 
 def sanitize_name(title):
@@ -108,7 +147,10 @@ def get_downloads_dir():
                     ("Data4", wintypes.BYTE * 8),
                 ]
 
-            folder_id = GUID(0x374DE290, 0x123F, 0x4565, (wintypes.BYTE * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+            folder_id = GUID(
+                0x374DE290, 0x123F, 0x4565,
+                (wintypes.BYTE * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
+            )
             out_ptr = ctypes.c_wchar_p()
             hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(out_ptr))
             if hr == 0 and out_ptr.value:
@@ -143,7 +185,6 @@ def reveal_in_file_manager(file_path):
     elif sys.platform == "darwin":
         subprocess.Popen(["open", "-R", str(resolved)])
     else:
-        # Try freedesktop FileManager1 DBus to highlight the exact file, fallback to xdg-open folder
         try:
             uri = resolved.as_uri()
             res = subprocess.run(
@@ -162,7 +203,10 @@ def reveal_in_file_manager(file_path):
                 return
         except Exception:
             pass
-        subprocess.Popen(["xdg-open", str(resolved.parent)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            ["xdg-open", str(resolved.parent)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
 
 
 def unique_download_path(base_name, suffix="-clip"):
@@ -175,20 +219,80 @@ def unique_download_path(base_name, suffix="-clip"):
     return candidate
 
 
-def run_ffmpeg(args):
-    result = subprocess.run(
-        args,
+def make_ytdlp_progress_hook(pct_start, pct_end, label):
+    last_sent = [0.0]
+
+    def hook(d):
+        now = time.monotonic()
+        if now - last_sent[0] < 0.22:
+            return
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            if total > 0:
+                ratio = max(0.0, min(1.0, downloaded / total))
+                pct = int(pct_start + ratio * (pct_end - pct_start))
+                last_sent[0] = now
+                send_message({"type": "progress", "percent": pct, "stage": f"{label} {int(ratio * 100)}%"})
+
+    return hook
+
+
+def run_ffmpeg_with_progress(args, total_duration, pct_start=60, pct_end=97):
+    global _active_proc
+    last_sent = 0.0
+    stderr_lines = []
+
+    cmd = [args[0], "-progress", "pipe:2", *args[1:]]
+    proc = subprocess.Popen(
+        cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         creationflags=WINDOWS_HIDE,
     )
-    if result.returncode != 0:
-        lines = [ln for ln in result.stderr.strip().splitlines() if ln.strip()]
-        detail = lines[-1][:300] if lines else "FFmpeg failed to encode the clip."
+    with _active_proc_lock:
+        _active_proc = proc
+
+    try:
+        for line in proc.stderr:
+            stripped = line.strip()
+            if stripped.startswith("out_time_us=") and total_duration > 0:
+                try:
+                    us = int(stripped.split("=", 1)[1])
+                    if us > 0:
+                        now = time.monotonic()
+                        if now - last_sent >= 0.2:
+                            ratio = max(0.0, min(1.0, (us / 1_000_000) / total_duration))
+                            pct = int(pct_start + ratio * (pct_end - pct_start))
+                            last_sent = now
+                            send_message({"type": "progress", "percent": pct, "stage": f"Encoding… {int(ratio * 100)}%"})
+                except ValueError:
+                    pass
+            elif stripped and "=" not in stripped:
+                stderr_lines.append(stripped)
+        proc.wait()
+    finally:
+        with _active_proc_lock:
+            _active_proc = None
+
+    if proc.returncode != 0:
+        detail = strip_ansi(stderr_lines[-1][:300]) if stderr_lines else "FFmpeg failed to encode the clip."
         raise RuntimeError(detail)
+
+
+def format_selector(max_width, max_height, fps):
+    fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
+    return (
+        f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+        f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
+        f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
+        f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
+        f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
+    )
 
 
 def handle_clip(msg):
@@ -208,8 +312,7 @@ def handle_clip(msg):
     end = float(msg.get("end") or 0)
     quality = str(msg.get("quality") or "1080p")
     fps = 60 if int(msg.get("fps") or 30) >= 60 else 30
-    bitrate_scale = float(msg.get("bitrateScale") or 1.0)
-    bitrate_scale = max(0.4, min(2.5, bitrate_scale))
+    bitrate_scale = max(0.4, min(2.5, float(msg.get("bitrateScale") or 1.0)))
     fit_limit = msg.get("fitLimit")
     fit_limit = int(fit_limit) if fit_limit else None
     title = msg.get("title") or "youtube-clip"
@@ -231,7 +334,7 @@ def handle_clip(msg):
         if budget <= AUDIO_BITRATE + 40_000:
             raise RuntimeError("Clip is too long to fit at usable quality. Trim shorter.")
 
-    send_message({"type": "progress", "percent": 15, "stage": "Downloading clip…"})
+    send_message({"type": "progress", "percent": 12, "stage": "Downloading clip…"})
 
     with tempfile.TemporaryDirectory(prefix="ytclip-") as tmp:
         tmp_dir = Path(tmp)
@@ -241,26 +344,19 @@ def handle_clip(msg):
         pad_end = end + 1.0
         trim_offset = start - pad_start
 
-        fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
-        # Support both landscape (e.g. 1920x1080) and vertical Shorts (e.g. 1080x1920)
-        fmt = (
-            f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
-            f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
-            f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
-        )
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
+            "no_color": True,
             "noplaylist": True,
             "ffmpeg_location": ffmpeg_dir,
-            "format": fmt,
+            "format": format_selector(max_width, max_height, fps),
             "merge_output_format": "mp4",
             "outtmpl": raw_template,
             "download_ranges": download_range_func(None, [(pad_start, pad_end)]),
             "force_keyframes_at_cuts": False,
+            "progress_hooks": [make_ytdlp_progress_hook(12, 58, "Downloading…")],
             "socket_timeout": 20,
             "retries": 2,
         }
@@ -282,7 +378,6 @@ def handle_clip(msg):
 
         for attempt in range(attempts):
             video_bitrate = max(60_000, int(budget - AUDIO_BITRATE))
-            # Preserve full vertical resolution on portrait YouTube Shorts (e.g. 1080x1920 for 1080p)
             vf = (
                 f"scale=w='if(gt(ih,iw),min({max_height},iw),min({max_width},iw))':"
                 f"h='if(gt(ih,iw),min({max_width},ih),min({max_height},ih))':"
@@ -303,7 +398,7 @@ def handle_clip(msg):
                 "-movflags", "+faststart",
                 str(out_temp),
             ]
-            run_ffmpeg(cmd)
+            run_ffmpeg_with_progress(cmd, duration, pct_start=60, pct_end=97)
             size = out_temp.stat().st_size
             if not fit_limit or size <= fit_limit or attempt == attempts - 1:
                 break
@@ -340,27 +435,21 @@ def handle_full_video(msg):
     max_width = preset["width"]
     max_height = preset["height"]
 
-    send_message({"type": "progress", "percent": 15, "stage": f"Downloading full {quality}…"})
+    send_message({"type": "progress", "percent": 10, "stage": f"Downloading {quality}…"})
 
     with tempfile.TemporaryDirectory(prefix="ytfull-") as tmp:
         tmp_dir = Path(tmp)
         raw_template = str(tmp_dir / "video.%(ext)s")
-        fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
-        fmt = (
-            f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-            f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
-            f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
-            f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b"
-        )
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
+            "no_color": True,
             "noplaylist": True,
-            "format": fmt,
+            "format": format_selector(max_width, max_height, fps),
             "merge_output_format": "mp4",
             "outtmpl": raw_template,
+            "progress_hooks": [make_ytdlp_progress_hook(10, 92, f"Downloading {quality}…")],
             "socket_timeout": 20,
             "retries": 2,
         }
@@ -376,7 +465,7 @@ def handle_full_video(msg):
         if not downloaded:
             raise RuntimeError("Could not download the video.")
 
-        send_message({"type": "progress", "percent": 90, "stage": "Saving MP4…"})
+        send_message({"type": "progress", "percent": 95, "stage": "Saving MP4…"})
         dest = unique_download_path(sanitize_name(title), suffix="")
         shutil.move(str(downloaded[0]), str(dest))
         send_message({
@@ -393,6 +482,8 @@ def main():
     if not msg:
         return
     action = msg.get("action")
+    if action in ("clip", "full"):
+        start_disconnect_watchdog()
     try:
         if action == "ping":
             has_ytdlp = False
@@ -403,7 +494,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })
@@ -422,7 +513,7 @@ def main():
             send_message({"ok": False, "error": f"Unknown action: {action}"})
     except Exception as exc:
         log(traceback.format_exc())
-        send_message({"type": "done", "ok": False, "error": str(exc)})
+        send_message({"type": "done", "ok": False, "error": strip_ansi(str(exc))})
 
 
 if __name__ == "__main__":
