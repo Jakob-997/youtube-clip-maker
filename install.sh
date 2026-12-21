@@ -20,8 +20,8 @@ fi
 
 if ! python3 -c "import yt_dlp" >/dev/null 2>&1; then
   echo "Installing yt-dlp..."
-  python3 -m pip install --user -U yt-dlp --quiet 2>/dev/null || \
-    python3 -m pip install --user --break-system-packages -U yt-dlp --quiet
+  python3 -m pip install --user -U "yt-dlp[default]" --quiet 2>/dev/null || \
+    python3 -m pip install --user --break-system-packages -U "yt-dlp[default]" --quiet
 fi
 
 OS="$(uname -s)"

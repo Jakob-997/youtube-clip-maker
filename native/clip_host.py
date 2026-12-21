@@ -307,6 +307,7 @@ def apply_auth_and_runtime_opts(ydl_opts, tmp_dir, msg):
         ydl_opts["cookiefile"] = str(cookie_path)
     if shutil.which("node"):
         ydl_opts["js_runtimes"] = {"node": {}}
+    ydl_opts["remote_components"] = ["ejs:github"]
 
 
 def build_target_candidates(msg):
@@ -680,7 +681,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.4.2",
+                "version": "1.4.3",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })

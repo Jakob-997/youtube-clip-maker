@@ -31,7 +31,7 @@ if not defined PY_CMD (
 %PY_CMD% -c "import yt_dlp" >nul 2>&1
 if errorlevel 1 (
   echo Installing yt-dlp...
-  %PY_CMD% -m pip install --user -U yt-dlp --quiet
+  %PY_CMD% -m pip install --user -U "yt-dlp[default]" --quiet
 )
 
 :: 3. Check FFmpeg
