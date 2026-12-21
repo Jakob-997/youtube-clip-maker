@@ -401,11 +401,20 @@
     };
   }
 
+  async function getAvailableFormats() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "GET_YT_FORMATS" });
+      if (res && Array.isArray(res.qualities)) return res;
+    } catch {}
+    return { qualities: [], has60fps: false, fps60Qualities: [] };
+  }
+
   // Expose isolated-world bridge for overlay.js
   window.__ytClipMakerBridge = {
     getVideoElement,
     getCurrentState,
     getChapters,
+    getAvailableFormats,
     togglePlay() {
       const video = getVideoElement();
       selectionEnd = null;

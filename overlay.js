@@ -43,6 +43,11 @@
     quality: "1080p",
     fps: 30,
     bitrateMode: "standard",
+    availableQualities: ["480p", "720p", "1080p"],
+    has60fps: false,
+    fps60Qualities: [],
+    formatsLoadedFor: null,
+    userChangedQuality: false,
     busy: false,
     lastFilePath: null,
     lastDownloadId: null,
@@ -425,7 +430,7 @@
               </div>
             </div>
 
-            <div class="stack">
+            <div class="stack" id="fps-section" hidden>
               <span class="adv-label">Frame rate</span>
               <div class="seg">
                 <button type="button" id="fps-30" aria-pressed="true">30 fps</button>
@@ -473,6 +478,7 @@
         summaryText: q("summary-text"),
         advToggle: q("adv-toggle"),
         advBox: q("adv-box"),
+        fpsSection: q("fps-section"),
         fps30: q("fps-30"),
         fps60: q("fps-60"),
         waWarn: q("wa-warn"),
@@ -642,14 +648,22 @@
     }
 
     const brObj = BITRATE_MODES.find((m) => m.id === state.bitrateMode) || BITRATE_MODES[1];
+    const availSet = new Set(state.availableQualities.length ? state.availableQualities : ["480p", "720p", "1080p"]);
+    const can60AtSelected = state.has60fps && (!state.fps60Qualities.length || state.fps60Qualities.includes(state.quality));
+    if (!can60AtSelected && state.fps !== 30) {
+      state.fps = 30;
+    }
     const fpsMult = state.fps >= 60 ? 1.35 : 1.0;
 
     let selectedBytes = 0;
     let selectedLabel = "1080p";
     for (const item of QUALITIES) {
+      const btn = els[`q-${item.id}`];
+      const available = availSet.has(item.id);
+      btn.hidden = !available;
       const estBytes = clipLen * ((item.bitrate * fpsMult * brObj.scale) / 8);
-      els[`q-${item.id}`].setAttribute("aria-pressed", String(state.quality === item.id));
-      els[`q-${item.id}`].disabled = state.busy;
+      btn.setAttribute("aria-pressed", String(state.quality === item.id));
+      btn.disabled = state.busy;
       els[`est-${item.id}`].textContent = clipLen ? `~${U.sizeLabel(estBytes)}` : "—";
       if (state.quality === item.id) {
         selectedBytes = estBytes;
@@ -657,6 +671,7 @@
       }
     }
 
+    els.fpsSection.hidden = !can60AtSelected;
     els.fps30.setAttribute("aria-pressed", String(state.fps === 30));
     els.fps60.setAttribute("aria-pressed", String(state.fps === 60));
     els.fps30.disabled = els.fps60.disabled = state.busy;
@@ -743,6 +758,7 @@
     for (const item of QUALITIES) {
       els[`q-${item.id}`].addEventListener("click", () => {
         state.quality = item.id;
+        state.userChangedQuality = true;
         render();
       });
     }
@@ -945,6 +961,32 @@
     rightControls.prepend(btn);
   }
 
+  async function refreshFormats() {
+    const vid = state.videoId;
+    if (!vid) return;
+    const info = await B.getAvailableFormats();
+    if (state.videoId !== vid) return;
+    if (info && Array.isArray(info.qualities) && info.qualities.length) {
+      state.availableQualities = info.qualities;
+      state.has60fps = Boolean(info.has60fps);
+      state.fps60Qualities = Array.isArray(info.fps60Qualities) ? info.fps60Qualities : [];
+      state.formatsLoadedFor = vid;
+
+      // Default to 1080p / 30fps unless unavailable on this video or user already picked one
+      if (!state.userChangedQuality || !state.availableQualities.includes(state.quality)) {
+        if (state.availableQualities.includes("1080p")) {
+          state.quality = "1080p";
+        } else {
+          state.quality = state.availableQualities[state.availableQualities.length - 1];
+        }
+      }
+      if (!state.has60fps || (state.fps60Qualities.length && !state.fps60Qualities.includes(state.quality))) {
+        state.fps = 30;
+      }
+      render();
+    }
+  }
+
   async function refreshChapters(autoSelectCurrent = false) {
     if (!state.videoId) return;
     const chapters = await B.getChapters(state.videoId, state.duration);
@@ -982,11 +1024,19 @@
       state.videoId = cur.videoId;
       state.chapters = [];
       state.selectedChapterIdx = "";
+      state.availableQualities = ["480p", "720p", "1080p"];
+      state.has60fps = false;
+      state.fps60Qualities = [];
+      state.formatsLoadedFor = null;
+      state.quality = "1080p";
+      state.fps = 30;
+      state.userChangedQuality = false;
       const defaultEnd = cur.duration > 0
         ? (isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100))
         : 30;
       setRange(0, defaultEnd, false);
       renderChapters();
+      refreshFormats();
       if (!isShortsPage()) refreshChapters(false);
     } else if (cur.duration > 0 && state.end > cur.duration + 0.5) {
       setRange(0, isShortsPage() ? Math.round(cur.duration * 100) / 100 : Math.min(30, Math.round(cur.duration * 100) / 100), false);
@@ -1022,6 +1072,9 @@
       } else if (cur.ready && state.start === 0 && cur.currentTime > 2 && cur.currentTime < cur.duration - 1) {
         const s = Math.floor(cur.currentTime);
         setRange(s, Math.min(cur.duration, s + 30), false);
+      }
+      if (cur.videoId && state.formatsLoadedFor !== cur.videoId) {
+        refreshFormats();
       }
       if (cur.videoId && !state.chapters.length && !isShortsPage()) {
         refreshChapters(true);

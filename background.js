@@ -267,8 +267,107 @@ function extractMainWorldChapters() {
   return { raw, duration };
 }
 
+function extractMainWorldFormats() {
+  const tiers = [
+    { id: "480p", min: 400, max: 599 },
+    { id: "720p", min: 600, max: 899 },
+    { id: "1080p", min: 900, max: 1259 },
+    { id: "1440p", min: 1260, max: 1799 },
+    { id: "4k", min: 1800, max: 9999 },
+  ];
+  const tierForDim = (dim) => {
+    for (const t of tiers) {
+      if (dim >= t.min && dim <= t.max) return t.id;
+    }
+    return null;
+  };
+
+  const foundQualities = new Set();
+  const fps60Qualities = new Set();
+  let has60fps = false;
+
+  const isShorts = /^\/shorts\//i.test(location.pathname);
+  const player = isShorts
+    ? (document.querySelector("ytd-reel-video-renderer[is-active] #shorts-player") ||
+       document.querySelector("#shorts-player") ||
+       document.querySelector("#movie_player"))
+    : document.querySelector("#movie_player");
+
+  // 1. Live streamingData formats (most accurate: gives exact width, height, fps)
+  const pr =
+    (player && typeof player.getPlayerResponse === "function" && player.getPlayerResponse()) ||
+    window.ytInitialPlayerResponse;
+
+  const sd = pr && pr.streamingData;
+  const allFormats = [
+    ...(sd && Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : []),
+    ...(sd && Array.isArray(sd.formats) ? sd.formats : []),
+  ];
+
+  for (const f of allFormats) {
+    if (!f || !f.width || !f.height) continue;
+    // Skip audio-only entries
+    if (f.mimeType && !/^video\//i.test(f.mimeType)) continue;
+    const shortSide = Math.min(Number(f.width), Number(f.height));
+    const tier = tierForDim(shortSide);
+    if (!tier) continue;
+    foundQualities.add(tier);
+    if (Number(f.fps) >= 48) {
+      has60fps = true;
+      fps60Qualities.add(tier);
+    }
+  }
+
+  // 2. Supplement / fallback: player.getAvailableQualityData()
+  if (player && typeof player.getAvailableQualityData === "function") {
+    try {
+      const qData = player.getAvailableQualityData() || [];
+      for (const item of qData) {
+        if (!item || item.isPlayable === false) continue;
+        const label = String(item.qualityLabel || "");
+        const m = /(\d{3,4})p(?:(\d{2}))?/i.exec(label);
+        if (!m) continue;
+        const dim = Number(m[1]);
+        const tier = tierForDim(dim);
+        if (!tier) continue;
+        foundQualities.add(tier);
+        if (m[2] && Number(m[2]) >= 48) {
+          has60fps = true;
+          fps60Qualities.add(tier);
+        }
+      }
+    } catch {}
+  }
+
+  const ordered = tiers.map((t) => t.id).filter((id) => foundQualities.has(id));
+  return {
+    qualities: ordered,
+    has60fps,
+    fps60Qualities: tiers.map((t) => t.id).filter((id) => fps60Qualities.has(id)),
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
+
+  if (msg.type === "GET_YT_FORMATS") {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ qualities: [], has60fps: false, fps60Qualities: [] });
+      return;
+    }
+    chrome.scripting.executeScript(
+      { target: { tabId }, world: "MAIN", func: extractMainWorldFormats },
+      (results) => {
+        if (chrome.runtime.lastError || !results || !results[0] || !results[0].result) {
+          sendResponse({ qualities: [], has60fps: false, fps60Qualities: [] });
+        } else {
+          sendResponse(results[0].result);
+        }
+      }
+    );
+    return true;
+  }
 
   if (msg.type === "GET_YT_CHAPTERS") {
     const tabId = sender && sender.tab && sender.tab.id;
