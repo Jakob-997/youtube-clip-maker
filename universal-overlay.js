@@ -61,6 +61,9 @@
   let pollTimer = null;
 
   const CSS = `
+    :host([hidden]) {
+      display: none !important;
+    }
     :host {
       all: initial;
       position: fixed;
@@ -818,7 +821,10 @@
   }
 
   function wireEvents() {
-    els.closeBtn.addEventListener("click", () => toggle(false));
+    els.closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggle(false);
+    });
 
     // Draggable header
     let dragOffset = null;
@@ -1019,6 +1025,7 @@
     const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !state.open;
     state.open = nextOpen;
     host.hidden = !nextOpen;
+    host.style.display = nextOpen ? "block" : "none";
 
     if (nextOpen) {
       state.url = overrideUrl || location.href;

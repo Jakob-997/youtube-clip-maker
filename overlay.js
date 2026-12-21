@@ -67,6 +67,9 @@
   let formatRetryTimer = null;
 
   const CARD_CSS = `
+    :host([hidden]) {
+      display: none !important;
+    }
     :host {
       all: initial;
       display: block;
@@ -1400,6 +1403,7 @@
       if (!ensureMountedInSidebar()) return;
       state.open = true;
       host.hidden = false;
+      host.style.display = "block";
 
       const cur = B.getCurrentState();
       if (cur.videoId) state.videoId = cur.videoId;
@@ -1425,7 +1429,10 @@
       render();
     } else {
       state.open = false;
-      if (host) host.hidden = true;
+      if (host) {
+        host.hidden = true;
+        host.style.display = "none";
+      }
       updateScrubBarHighlight();
       updatePlayerButtonVisual();
       ensureShortsButton();
