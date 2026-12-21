@@ -423,15 +423,10 @@ def handle_probe(msg):
     })
 
 
-def format_selector(max_width, max_height, fps):
-    fps_filter = "[fps<=60]" if fps >= 60 else "[fps<=30]"
-    return (
-        f"bv[width<={max_width}][height<={max_height}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-        f"bv[width<={max_height}][height<={max_width}]{fps_filter}[ext=mp4]+ba[ext=m4a]/"
-        f"bv[width<={max_width}][height<={max_height}]{fps_filter}+ba/"
-        f"bv[width<={max_height}][height<={max_width}]{fps_filter}+ba/"
-        f"bv[height<={max_height}]+ba/bv[width<={max_height}]+ba/b[height<={max_height}]/b"
-    )
+def apply_format_opts(ydl_opts, max_height, fps):
+    """Use yt-dlp's modern format_sort so vertical Shorts, missing metadata, and audio-less clips never fail."""
+    ydl_opts["format"] = "bv*+ba/bv*/b"
+    ydl_opts["format_sort"] = [f"res:{max_height}", f"fps:{fps}", "ext:mp4:m4a"]
 
 
 def handle_clip(msg):
@@ -492,13 +487,13 @@ def handle_clip(msg):
             "no_color": True,
             "noplaylist": True,
             "ffmpeg_location": ffmpeg_dir,
-            "format": format_selector(max_width, max_height, fps),
             "merge_output_format": "mp4",
             "outtmpl": raw_template,
             "progress_hooks": [make_ytdlp_progress_hook(12, 58, "Downloading…")],
             "socket_timeout": 20,
             "retries": 2,
         }
+        apply_format_opts(base_opts, max_height, fps)
         apply_auth_and_runtime_opts(base_opts, tmp_dir, msg)
 
         def try_download(target_url, headers, with_ranges):
@@ -618,7 +613,6 @@ def handle_full_video(msg):
             "noprogress": True,
             "no_color": True,
             "noplaylist": True,
-            "format": format_selector(max_width, max_height, fps),
             "merge_output_format": "mp4",
             "outtmpl": raw_template,
             "progress_hooks": [make_ytdlp_progress_hook(10, 92, f"Downloading {quality}…")],
@@ -627,6 +621,7 @@ def handle_full_video(msg):
         }
         if ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = ffmpeg_dir
+        apply_format_opts(ydl_opts, max_height, fps)
         apply_auth_and_runtime_opts(ydl_opts, tmp_dir, msg)
 
         info = None
@@ -685,7 +680,7 @@ def main():
                 pass
             send_message({
                 "ok": True,
-                "version": "1.4.1",
+                "version": "1.4.2",
                 "ffmpeg": bool(find_ffmpeg()),
                 "yt_dlp": has_ytdlp,
             })
